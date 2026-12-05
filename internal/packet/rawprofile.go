@@ -214,6 +214,11 @@ func sportBand(lo, hi int) (uint32, uint32) {
 	return uint32(lo), uint32(hi - lo + 1)
 }
 
+type RawPath struct {
+	SendLocal, SendPeer       string
+	ReceiveLocal, ReceivePeer string
+}
+
 type SportRotation struct {
 	Every  int
 	Dports int

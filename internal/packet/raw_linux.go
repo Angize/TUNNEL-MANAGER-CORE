@@ -55,6 +55,7 @@ type Raw struct {
 	rxMove    bool
 
 	localIP      atomic.Pointer[net.IPAddr]
+	rxPeer       net.IP
 	soloPeer     atomic.Pointer[net.IPAddr]
 	peerFiltered atomic.Bool
 
@@ -263,7 +264,7 @@ func newRaw(conn *net.IPConn, dev *tun.Device, obfs bool, psk, cipher, profile, 
 }
 
 func (r *Raw) openSendSocket() error {
-	if r.proto == r.rxProto {
+	if r.proto == r.rxProto && r.rxPeer == nil {
 		return nil
 	}
 	c, err := txSocket(r.proto)
@@ -323,6 +324,13 @@ func (r *Raw) notePeerSeq(next uint32, first bool) {
 	}
 }
 
+func (r *Raw) replyTo(from *net.IPAddr) *net.IPAddr {
+	if r.rxPeer != nil {
+		return r.soloPeer.Load()
+	}
+	return from
+}
+
 func (r *Raw) sendTCPFlags(flags byte, to *net.IPAddr, cport uint16) {
 	if to == nil || r.proto != protoTCP {
 		return
@@ -367,7 +375,7 @@ func (r *Raw) tcpFlow(raw []byte, addr *net.IPAddr) bool {
 			r.notePeerSeq(seq+1, true)
 		}
 		r.learnClientPort(binary.BigEndian.Uint16(tcp[0:2]))
-		r.sendTCPFlags(tcpSynAck, addr, r.cport())
+		r.sendTCPFlags(tcpSynAck, r.replyTo(addr), r.cport())
 		return true
 	case flags&tcpSyn != 0:
 		if !r.isClient {
@@ -375,7 +383,7 @@ func (r *Raw) tcpFlow(raw []byte, addr *net.IPAddr) bool {
 		}
 		r.notePeerSeq(seq+1, true)
 		r.synAcked.Store(true)
-		r.sendTCPFlags(tcpAckBit, addr, r.cport())
+		r.sendTCPFlags(tcpAckBit, r.replyTo(addr), r.cport())
 		return true
 	}
 	if n := len(tcp) - off; n > 0 && off >= 20 && off <= len(tcp) {
@@ -399,91 +407,63 @@ func (r *Raw) echoTS() uint32 {
 	return r.tsPeer.Load() + uint32(time.Since(time.Unix(0, r.tsStart.Load()))/time.Millisecond)
 }
 
-func dialRawBase(peerIP string, dev *tun.Device, obfs bool, psk, cipher, profile, rxProfile string, rawProto, rawPort int, facade bool) (*Raw, error) {
-	proto, rxProto, err := rawProtos(profile, rxProfile, rawProto)
-	if err != nil {
-		return nil, err
+func OpenRaw(client bool, address string, path *RawPath, dev *tun.Device, obfs bool, psk, cipher, profile, downProfile string, fec bool, fecData, fecParity, rawProto, rawPort, rawSport int, sportRandom bool, rot SportRotation, grePtype int, facade bool, extraQ ...*tun.Device) (*Raw, error) {
+	tx, rx := profile, downProfile
+	if !client {
+		tx, rx = downProfile, profile
 	}
-	ip := parseIP4(hostOnly(peerIP))
-	if ip == nil {
-		return nil, fmt.Errorf("raw: peer %q is not an IPv4 address", peerIP)
-	}
-	conn, err := net.ListenIP("ip4:"+strconv.Itoa(rxProto), &net.IPAddr{IP: net.IPv4zero})
-	if err != nil {
-		return nil, err
-	}
-	applyConnSockBuf(conn)
-	r := newRaw(conn, dev, obfs, psk, cipher, profile, rxProfile, true, facade)
-	r.proto, r.rxProto, r.port = proto, rxProto, rawPortFor(profile, rxProfile, rawPort)
-	if err := r.openSendSocket(); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	r.soloPeer.Store(&net.IPAddr{IP: ip})
-	if lip := routeLocalIP(ip); lip != nil {
-		r.localIP.Store(&net.IPAddr{IP: lip})
-	}
-	return r, nil
-}
-
-func listenRawBase(listenIP string, dev *tun.Device, obfs bool, psk, cipher, profile, rxProfile string, rawProto, rawPort int, facade bool) (*Raw, error) {
-	proto, rxProto, err := rawProtos(profile, rxProfile, rawProto)
+	proto, rxProto, err := rawProtos(tx, rx, rawProto)
 	if err != nil {
 		return nil, err
 	}
 	bind := net.IPv4zero
-	if h := hostOnly(listenIP); h != "" && h != "0.0.0.0" {
-		if ip := parseIP4(h); ip != nil {
-			bind = ip
+	var peer, local, rxPeer net.IP
+	if path != nil {
+		bind, rxPeer = parseIP4(path.ReceiveLocal), parseIP4(path.ReceivePeer)
+		local, peer = parseIP4(path.SendLocal), parseIP4(path.SendPeer)
+		if bind == nil || rxPeer == nil || peer == nil || local == nil || !canBindSource(local) {
+			return nil, fmt.Errorf("raw: invalid directional endpoints or unavailable local source %s", path.SendLocal)
 		}
+	} else if client {
+		peer = parseIP4(hostOnly(address))
+		if peer == nil {
+			return nil, fmt.Errorf("raw: peer %q is not an IPv4 address", address)
+		}
+		local = routeLocalIP(peer)
+	} else if ip := parseIP4(hostOnly(address)); ip != nil {
+		bind = ip
 	}
 	conn, err := net.ListenIP("ip4:"+strconv.Itoa(rxProto), &net.IPAddr{IP: bind})
 	if err != nil {
 		return nil, err
 	}
-
-	if err := enablePktinfoDst(conn); err != nil {
-		log.Printf("raw: WARNING IP_PKTINFO could not be enabled (%v) — replies will leave from the kernel-default source; a destination-rotation pool will burn every IP except that one", err)
+	applyConnSockBuf(conn)
+	if !client && path == nil {
+		if err := enablePktinfoDst(conn); err != nil {
+			log.Printf("raw: cannot learn the local reply address: %v", err)
+		}
 	}
-	r := newRaw(conn, dev, obfs, psk, cipher, profile, rxProfile, false, facade)
-	r.proto, r.rxProto, r.port = proto, rxProto, rawPortFor(profile, rxProfile, rawPort)
+	r := newRaw(conn, dev, obfs, psk, cipher, tx, rx, client, facade)
+	r.proto, r.rxProto, r.port = proto, rxProto, rawPortFor(tx, rx, rawPort)
+	r.rxPeer = rxPeer
+	if peer != nil {
+		r.soloPeer.Store(&net.IPAddr{IP: peer})
+	}
+	if local != nil {
+		r.localIP.Store(&net.IPAddr{IP: local})
+	}
 	if err := r.openSendSocket(); err != nil {
 		conn.Close()
 		return nil, err
 	}
-	return r, nil
-}
-
-func DialRaw(peerIP string, dev *tun.Device, obfs bool, psk, cipher, profile, downProfile string, fec bool, fecData, fecParity, rawProto, rawPort, rawSport int, sportRandom bool, rot SportRotation, grePtype int, facade bool, extraQ ...*tun.Device) (*Raw, error) {
-	r, err := dialRawBase(peerIP, dev, obfs, psk, cipher, profile, downProfile, rawProto, rawPort, facade)
-	if err != nil {
-		return nil, err
-	}
-	r.grePtype = greWirePtype(grePtype)
-
-	r.setSportMode(sportRandom, rawSport)
-	r.setSportRotate(rot)
-	r.filterSrc(buildSrcAllow([]string{r.soloPeer.Load().IP.String()}))
-	r.initFec(fec, fecData, fecParity)
-	r.rxw = newTunWriters(append([]*tun.Device{dev}, extraQ...))
-	if err := r.buildTxQueues(extraQ, r.proto); err != nil {
-		r.Close()
-		return nil, err
-	}
-	r.wireAntiLeak()
-	r.logTxQueues()
-	return r, nil
-}
-
-func ListenRaw(listenIP string, dev *tun.Device, obfs bool, psk, cipher, profile, downProfile string, fec bool, fecData, fecParity, rawProto, rawPort, rawSport int, sportRandom bool, rot SportRotation, grePtype int, facade bool, extraQ ...*tun.Device) (*Raw, error) {
-	r, err := listenRawBase(listenIP, dev, obfs, psk, cipher, downProfile, profile, rawProto, rawPort, facade)
-	if err != nil {
-		return nil, err
-	}
 	r.grePtype = greWirePtype(grePtype)
 	r.setSportMode(sportRandom, rawSport)
 	r.setSportRotate(rot)
-	applyConnSockBuf(r.conn)
+	if path != nil {
+		r.filterSrc(buildSrcAllow([]string{path.ReceivePeer}))
+	} else if client {
+		r.filterSrc(buildSrcAllow([]string{peer.String()}))
+	}
 	r.initFec(fec, fecData, fecParity)
 	r.rxw = newTunWriters(append([]*tun.Device{dev}, extraQ...))
 	if err := r.buildTxQueues(extraQ, r.proto); err != nil {
@@ -1011,7 +991,9 @@ func (r *Raw) wireAntiLeak() {
 			bandLo: r.rotPerm.lo, bandSpan: r.rotPerm.span, own: r.proto == r.rxProto,
 			isClient: r.isClient, marked: marked, portsMove: r.rxMove}, r.tunName())
 	})
-	if p := r.dst(); p != nil {
+	if r.rxPeer != nil {
+		r.leak.scope(r.rxPeer)
+	} else if p := r.dst(); p != nil {
 		r.leak.scope(p.IP)
 	}
 }
@@ -1094,7 +1076,7 @@ func (r *Raw) recvConnLoop() error {
 			if !r.acceptSrc(addr.IP) {
 				continue
 			}
-			if !r.isClient {
+			if !r.isClient && r.rxPeer == nil {
 				r.learnReplySrc(m.OOB[:m.NN])
 			}
 			r.handleRaw(m.Buffers[0][:m.N], addr)
@@ -1182,6 +1164,9 @@ func (r *Raw) handleCrypto(body []byte, addr *net.IPAddr, sport uint16) {
 }
 
 func (r *Raw) learnPeer(addr *net.IPAddr) {
+	if r.rxPeer != nil {
+		return
+	}
 	if r.pp == nil {
 		r.soloPeer.Store(addr)
 	}
@@ -1231,7 +1216,7 @@ func (r *Raw) tryHandshake(body []byte, addr *net.IPAddr, hsSport uint16) {
 
 	if len(r.staged) > 0 {
 		if resp, ok := r.hsCache.get(body); ok {
-			r.writeCtrlTo(resp, addr, r.replyPort(hsSport))
+			r.writeCtrlTo(resp, r.replyTo(addr), r.replyPort(hsSport))
 			return
 		}
 	}
@@ -1258,7 +1243,7 @@ func (r *Raw) tryHandshake(body []byte, addr *net.IPAddr, hsSport uint16) {
 	}
 	if msg2 := crypto.RespMsg(r.psk, eInit, sr); msg2 != nil {
 		r.hsCache.put(body, msg2)
-		r.writeCtrlTo(msg2, addr, r.replyPort(hsSport))
+		r.writeCtrlTo(msg2, r.replyTo(addr), r.replyPort(hsSport))
 	}
 }
 
@@ -1274,7 +1259,7 @@ func (r *Raw) writeCtrlTo(body []byte, to *net.IPAddr, cport uint16) {
 func (r *Raw) dispatch(typ byte, payload []byte, own *[]byte, addr *net.IPAddr) {
 	switch typ {
 	case typePing:
-		r.send(typePong, nil, addr)
+		r.send(typePong, nil, r.replyTo(addr))
 	case typePong:
 	case typeData:
 		r.rxw.writeOwned(payload, own)
@@ -1350,6 +1335,9 @@ func parseIP4s(ips []string) []net.IP {
 }
 
 func (r *Raw) acceptSrc(ip net.IP) bool {
+	if r.rxPeer != nil {
+		return ip.Equal(r.rxPeer)
+	}
 	peer := r.dst()
 	if peer != nil && ip.Equal(peer.IP) {
 		return true

@@ -124,6 +124,8 @@ type Config struct {
 
 	RawProfile string `json:"raw_profile"`
 
+	RawDownLocal   string `json:"raw_down_local"`
+	RawDownPeer    string `json:"raw_down_peer"`
 	RawProfileDown string `json:"raw_profile_down"`
 
 	RawGrePtype     int `json:"raw_gre_ptype"`
@@ -378,7 +380,28 @@ func rawProtoBorrowed(proto int) error {
 		" Use raw_profile \"" + owner + "\" instead")
 }
 
+func (c *Config) rawPath() *packet.RawPath {
+	if c.RawDownLocal == "" && c.RawDownPeer == "" {
+		return nil
+	}
+	if c.Role == "client" {
+		return &packet.RawPath{SendLocal: c.BindIP, SendPeer: c.Peer, ReceiveLocal: c.RawDownLocal, ReceivePeer: c.RawDownPeer}
+	}
+	return &packet.RawPath{SendLocal: c.RawDownLocal, SendPeer: c.RawDownPeer, ReceiveLocal: c.Listen, ReceivePeer: c.Peer}
+}
+
 func (c *Config) validate() error {
+	if path := c.rawPath(); path != nil {
+		if c.Transport != "raw" || (c.Role != "client" && c.Role != "server") || len(c.PeerIPs)+len(c.SrcIPs)+len(c.PeerSrcIPs)+len(c.ListenIPs) != 0 {
+			return errors.New("directional addresses require a direct RAW tunnel with fixed IPv4 endpoints")
+		}
+		for _, addr := range []string{path.SendLocal, path.SendPeer, path.ReceiveLocal, path.ReceivePeer} {
+			ip := net.ParseIP(addr)
+			if ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() {
+				return fmt.Errorf("invalid directional RAW endpoint %q", addr)
+			}
+		}
+	}
 	switch c.Role {
 	case "server":
 		if c.Listen == "" {
