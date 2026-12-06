@@ -1,0 +1,29 @@
+package main
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestHTTPDirectOriginConfig(t *testing.T) {
+	var base Config
+	if err := json.Unmarshal([]byte(`{"role":"client","transport":"ws","cdn_carrier":"http","crypto":{"enabled":true,"psk":"http-test"},"ws_tls":true,"ws_host":"cdn.example.org","peer":"198.51.100.20:443","tun_name":"core1","tun_addr":"10.1.1.2/30","http_direct_origin":"192.0.2.1:25303"}`), &base); err != nil {
+		t.Fatal(err)
+	}
+	base.applyDefaults()
+	if err := base.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for reason, mutate := range map[string]func(*Config){
+		"wrong carrier":      func(c *Config) { c.CDNCarrier = "grpc" },
+		"unencrypted tunnel": func(c *Config) { c.Crypto.Enabled = false },
+		"unencrypted edge":   func(c *Config) { c.WSTLS = false },
+		"unresolved origin":  func(c *Config) { c.HTTPDirectOrigin = "cdn.example.org:443" },
+	} {
+		cfg := base
+		mutate(&cfg)
+		if cfg.validate() == nil {
+			t.Errorf("accepted %s", reason)
+		}
+	}
+}

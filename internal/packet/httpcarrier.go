@@ -3,7 +3,9 @@ package packet
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -724,22 +726,45 @@ func (b *TCP) runDownStream(hc *http.Client, ctx context.Context, base, sid stri
 }
 
 func (b *TCP) dialHTTPCPost(hc *http.Client, closeIdle func(), ctx context.Context, cancel func(), base, sid, dialAddr string, setHdr func(*http.Request)) (net.Conn, error) {
-	first, err := b.openDownStream(hc, ctx, base, sid, 0, setHdr)
+	readClient, readBase, postID := hc, base, sid
+	if b.httpDirectOrigin != "" {
+		noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc.CheckRedirect = noRedirect
+		direct := &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialFromBand(ctx, func() *net.Dialer { return b.dialer(connectTimeout) }, addr)
+		}}
+		readClient = &http.Client{Transport: direct, CheckRedirect: noRedirect}
+		readBase = "http://" + b.httpDirectOrigin + b.wsPath
+		postID = directPostID(b.psk, sid)
+		closeEdge := closeIdle
+		closeIdle = func() {
+			direct.CloseIdleConnections()
+			closeEdge()
+		}
+	}
+	first, err := b.openDownStream(readClient, ctx, readBase, sid, 0, setHdr)
+	if err == nil && b.httpDirectOrigin != "" {
+		err = checkHTTPPostPath(ctx, hc, base, postID, setHdr)
+	}
 	if err != nil {
 		cancel()
+		if first != nil {
+			first.Body.Close()
+		}
+		readClient.CloseIdleConnections()
 		return nil, err
 	}
 	urlFor := func(seq uint64) string {
-		return base + "?s=" + sid + "&seq=" + strconv.FormatUint(seq, 10)
+		return base + "?s=" + postID + "&seq=" + strconv.FormatUint(seq, 10)
 	}
 	conn, pw, fail := newHTTPCClientConn(dialAddr, cancel, closeIdle)
 	q := newReseq(pw, maxStripePend(carrierStreams))
 	go func() {
 		readStripe(first.Body, q, fail)
-		b.runDownStream(hc, ctx, base, sid, 0, setHdr, q, fail)
+		b.runDownStream(readClient, ctx, readBase, sid, 0, setHdr, q, fail)
 	}()
 	for i := 1; i < carrierStreams; i++ {
-		go b.runDownStream(hc, ctx, base, sid, i, setHdr, q, fail)
+		go b.runDownStream(readClient, ctx, readBase, sid, i, setHdr, q, fail)
 	}
 	conn.aw = newHTTPCUp(ctx, hc, urlFor, setHdr, fail)
 	return conn, nil
@@ -753,6 +778,31 @@ type httpcSession struct {
 	done  chan struct{}
 	start sync.Once
 	end   sync.Once
+}
+
+func directPostID(psk, readID string) string {
+	mac := hmac.New(sha256.New, []byte(psk))
+	mac.Write([]byte("http-direct-post:" + readID))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+func checkHTTPPostPath(ctx context.Context, hc *http.Client, base, id string, setHdr func(*http.Request)) error {
+	probe, cancel := context.WithTimeout(ctx, httpcHeaderWait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probe, http.MethodPost, base+"?s="+id, nil)
+	if err != nil {
+		return err
+	}
+	setHdr(req)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return edgeHTTPErr{fmt.Errorf("httpc: CDN session check got HTTP %d", resp.StatusCode)}
+	}
+	return nil
 }
 
 func (b *TCP) httpcGetOrCreate(sid string) *httpcSession {
@@ -881,6 +931,10 @@ func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+		if b.httpDirectOrigin != "" {
+			http.NotFound(w, r)
+			return
+		}
 		b.serveHTTPCGrpc(w, r, sid)
 		return
 	}
@@ -888,6 +942,10 @@ func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
 		s := b.httpcLookup(sid)
 		if s == nil {
 			http.Error(w, "Not Found", http.StatusNotFound)
+			return
+		}
+		if b.httpDirectOrigin != "" && r.ContentLength == 0 && !r.URL.Query().Has("seq") {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		seq, err := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
@@ -912,6 +970,9 @@ func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
+	}
+	if b.httpDirectOrigin != "" {
+		sid = directPostID(b.psk, sid)
 	}
 
 	fl, ok := w.(http.Flusher)
