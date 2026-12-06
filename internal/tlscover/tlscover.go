@@ -192,7 +192,7 @@ func (sv *Server) Handle(raw net.Conn, deadline time.Time) (net.Conn, error) {
 	hello, sid, err := readClientHello(raw)
 	if err == nil && openToken(sv.psk, sid) && sv.firstSight(sid) {
 		_ = raw.SetDeadline(time.Time{})
-		pc := &prefixConn{Conn: raw, pre: hello}
+		pc := ReplayPrefix(raw, hello)
 
 		s := tls.Server(pc, &tls.Config{Certificates: []tls.Certificate{*sv.cert}, MinVersion: tls.VersionTLS13})
 		_ = s.SetDeadline(deadline)
@@ -318,6 +318,10 @@ func readClientHello(c net.Conn) (buf, sid []byte, err error) {
 	}
 	sid = body[39 : 39+sidLen]
 	return buf, sid, nil
+}
+
+func ReplayPrefix(c net.Conn, prefix []byte) net.Conn {
+	return &prefixConn{Conn: c, pre: prefix}
 }
 
 type prefixConn struct {

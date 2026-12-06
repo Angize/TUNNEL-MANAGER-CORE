@@ -723,13 +723,13 @@ func (b *TCP) sniGroupHosts(g string) map[string]bool {
 	return out
 }
 
-func ListenWS(listenAddr string, dev *tun.Device, obfs, cryptoOn bool, psk, cipher, wsPath string, tlsCfg *tls.Config, httpc bool, extra ...*tun.Device) (*TCP, error) {
-	ln, err := serverListen(listenAddr, tlsCfg)
+func ListenWS(listenAddr string, dev *tun.Device, obfs, cryptoOn bool, psk, cipher, wsPath string, tlsCfg *tls.Config, httpc bool, directOrigin string, extra ...*tun.Device) (*TCP, error) {
+	ln, err := serverListen(listenAddr, tlsCfg, directOrigin != "")
 	if err != nil {
 		return nil, err
 	}
 	return &TCP{dev: dev, cryptoOn: cryptoOn, cipher: cipher, obfs: obfs, psk: psk,
-		ws: true, httpc: httpc, wsPath: wsPath, addr: listenAddr, lns: []net.Listener{ln}, closeCh: make(chan struct{}),
+		ws: true, httpc: httpc, httpDirectOrigin: directOrigin, wsPath: wsPath, addr: listenAddr, lns: []net.Listener{ln}, closeCh: make(chan struct{}),
 		preAuth: make(chan struct{}, maxPreAuthConns), httpcSessions: make(map[string]*httpcSession), extra: extra}, nil
 }
 

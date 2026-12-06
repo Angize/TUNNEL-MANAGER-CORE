@@ -4,10 +4,70 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
 	"net"
+	"sync"
+
+	"github.com/Angize/TUNNEL-MANAGER-CORE/internal/tlscover"
 )
 
-func serverListen(addr string, tlsCfg *tls.Config) (net.Listener, error) {
+type originListener struct {
+	net.Listener
+	config *tls.Config
+}
+
+type originConn struct {
+	net.Conn
+	protocol func() (net.Conn, error)
+}
+
+func (l *originListener) Accept() (net.Conn, error) {
+	raw, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	selectProtocol := sync.OnceValues(func() (net.Conn, error) {
+		var first [1]byte
+		if _, err := io.ReadFull(raw, first[:]); err != nil {
+			return nil, err
+		}
+		c := tlscover.ReplayPrefix(raw, first[:])
+		if first[0] == 0x16 {
+			return tls.Server(c, l.config), nil
+		}
+		return c, nil
+	})
+	return &originConn{Conn: raw, protocol: selectProtocol}, nil
+}
+
+func (c *originConn) Read(p []byte) (int, error) {
+	conn, err := c.protocol()
+	if err != nil {
+		return 0, err
+	}
+	return conn.Read(p)
+}
+
+func (c *originConn) Write(p []byte) (int, error) {
+	conn, err := c.protocol()
+	if err != nil {
+		return 0, err
+	}
+	return conn.Write(p)
+}
+
+func serverListen(addr string, tlsCfg *tls.Config, split bool) (net.Listener, error) {
+	if split {
+		cert, err := tlscover.SelfSignedCert("tunnel-origin")
+		if err != nil {
+			return nil, err
+		}
+		ln, err := listenTCP(addr)
+		if err != nil {
+			return nil, err
+		}
+		return &originListener{ln, &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}}, nil
+	}
 	ln, err := listenTCP(addr)
 	if err != nil || tlsCfg == nil {
 		return ln, err

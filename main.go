@@ -166,9 +166,8 @@ func main() {
 			if cfg.cdnIsHTTP() {
 				carrier = "http"
 			}
-			b, err = packet.ListenWS(cfg.Listen, dev, cfg.Obfs, cryptoOn, cfg.Crypto.PSK, cfg.Crypto.Cipher, cfg.WSPath, srvTLS, cfg.cdnIsHTTP(), devs[1:]...)
+			b, err = packet.ListenWS(cfg.Listen, dev, cfg.Obfs, cryptoOn, cfg.Crypto.PSK, cfg.Crypto.Cipher, cfg.WSPath, srvTLS, cfg.cdnIsHTTP(), cfg.HTTPDirectOrigin, devs[1:]...)
 			if err == nil {
-				b.(*packet.TCP).SetHTTPDirectOrigin(cfg.HTTPDirectOrigin)
 				log.Printf("tnl-core: listening (core/%s%s%s) on %s", carrier, obfsTag, tlsTag, cfg.Listen)
 			}
 		case "client":
