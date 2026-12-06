@@ -193,6 +193,7 @@ type Config struct {
 
 	CDNCarrier       string `json:"cdn_carrier"`
 	HTTPDirectOrigin string `json:"http_direct_origin"`
+	HTTPDirectUpload bool   `json:"http_direct_upload"`
 
 	HTTPUpWorkers int `json:"http_up_workers"`
 	HTTPUpBatchKB int `json:"http_up_batch_kb"`
@@ -556,6 +557,9 @@ func (c *Config) validate() error {
 			return errors.New("raw transport requires crypto enabled (the AEAD both encrypts and authenticates each raw packet)")
 		}
 	case "ws":
+		if c.HTTPDirectUpload && (c.Role != "client" || c.HTTPDirectOrigin == "") {
+			return errors.New("http_direct_upload needs a client with http_direct_origin")
+		}
 		if c.HTTPDirectOrigin != "" {
 			if c.CDNCarrier != "http" || !c.Crypto.Enabled || c.SrvCert != "" || (c.Role == "client" && !c.WSTLS) {
 				return errors.New("http_direct_origin requires encrypted HTTP with TLS at the CDN and a plain HTTP origin")
@@ -708,6 +712,7 @@ func (c *Config) validate() error {
 		{"raw_facade", "raw", c.RawFacade},
 		{"cdn_carrier", "ws", c.CDNCarrier != ""},
 		{"http_direct_origin", "ws", c.HTTPDirectOrigin != ""},
+		{"http_direct_upload", "ws", c.HTTPDirectUpload},
 		{"http_streams", "ws", c.HTTPStreams != 0},
 		{"http_up_workers", "ws", c.HTTPUpWorkers != 0},
 		{"http_up_batch_kb", "ws", c.HTTPUpBatchKB != 0},

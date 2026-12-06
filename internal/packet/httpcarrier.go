@@ -389,6 +389,9 @@ func (b *TCP) establishHTTPC() (net.Conn, string, string, error) {
 }
 
 func (b *TCP) dialHTTPCOnce(dialAddr, host string, ech []byte) (net.Conn, error) {
+	if b.httpDirectUpload {
+		return b.dialUploadSession(dialAddr, host, ech)
+	}
 	h2 := b.httpcMode == "grpc" && b.wsTLS
 
 	rawDial := func(ctx context.Context) (net.Conn, error) {
@@ -924,6 +927,10 @@ func readPostBody(r *http.Request, pool bool) ([]byte, *[]byte, error) {
 }
 
 func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
+	if b.httpDirectOrigin != "" && r.URL.Query().Has("download") {
+		b.handleDownload(w, r)
+		return
+	}
 	sid := r.URL.Query().Get("s")
 	if len(sid) != 32 || strings.Trim(sid, "0123456789abcdef") != "" {
 		http.Error(w, "Not Found", http.StatusNotFound)

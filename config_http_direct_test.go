@@ -14,11 +14,17 @@ func TestHTTPDirectOriginConfig(t *testing.T) {
 	if err := base.validate(); err != nil {
 		t.Fatal(err)
 	}
+	base.HTTPDirectUpload = true
+	if err := base.validate(); err != nil {
+		t.Fatal(err)
+	}
 	for reason, mutate := range map[string]func(*Config){
-		"wrong carrier":      func(c *Config) { c.CDNCarrier = "grpc" },
-		"unencrypted tunnel": func(c *Config) { c.Crypto.Enabled = false },
-		"unencrypted edge":   func(c *Config) { c.WSTLS = false },
-		"unresolved origin":  func(c *Config) { c.HTTPDirectOrigin = "cdn.example.org:443" },
+		"missing direct origin": func(c *Config) { c.HTTPDirectOrigin = "" },
+		"server upload flag":    func(c *Config) { c.Role = "server" },
+		"wrong carrier":         func(c *Config) { c.CDNCarrier = "grpc" },
+		"unencrypted tunnel":    func(c *Config) { c.Crypto.Enabled = false },
+		"unencrypted edge":      func(c *Config) { c.WSTLS = false },
+		"unresolved origin":     func(c *Config) { c.HTTPDirectOrigin = "cdn.example.org:443" },
 	} {
 		cfg := base
 		mutate(&cfg)
