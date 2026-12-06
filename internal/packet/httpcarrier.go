@@ -1001,6 +1001,9 @@ func (b *TCP) runHTTPCServer() {
 		h2s.MaxUploadBufferPerStream = int32(n)
 	}
 	srv := &http.Server{Handler: h2c.NewHandler(mux, h2s)}
+	if b.httpDirectOrigin != "" {
+		srv.ReadHeaderTimeout = httpcHeaderWait
+	}
 	b.httpSrv.Store(srv)
 	if err := srv.Serve(b.lns[0]); err != nil && !b.closed.Load() {
 		log.Printf("core/http: server: %v", err)
