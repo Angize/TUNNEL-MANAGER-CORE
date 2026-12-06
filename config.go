@@ -191,7 +191,8 @@ type Config struct {
 	SNIMode  string `json:"sni_mode"`
 	SplitTTL int    `json:"split_ttl"`
 
-	CDNCarrier string `json:"cdn_carrier"`
+	CDNCarrier       string `json:"cdn_carrier"`
+	HTTPDirectOrigin string `json:"http_direct_origin"`
 
 	HTTPUpWorkers int `json:"http_up_workers"`
 	HTTPUpBatchKB int `json:"http_up_batch_kb"`
@@ -555,6 +556,14 @@ func (c *Config) validate() error {
 			return errors.New("raw transport requires crypto enabled (the AEAD both encrypts and authenticates each raw packet)")
 		}
 	case "ws":
+		if c.HTTPDirectOrigin != "" {
+			if c.CDNCarrier != "http" || !c.Crypto.Enabled || c.SrvCert != "" || (c.Role == "client" && !c.WSTLS) {
+				return errors.New("http_direct_origin requires encrypted HTTP with TLS at the CDN and a plain HTTP origin")
+			}
+			if err := validatePoolEndpoint("http_direct_origin", c.HTTPDirectOrigin, true); err != nil {
+				return err
+			}
+		}
 		if c.WSTLS && c.Role == "client" && c.WSHost == "" && len(c.WSEdgeIPs) == 0 {
 			return errors.New("ws_tls requires ws_host (the TLS SNI / fronting domain)")
 		}
@@ -698,6 +707,7 @@ func (c *Config) validate() error {
 		{"raw_dports", "raw", c.RawDports != 0},
 		{"raw_facade", "raw", c.RawFacade},
 		{"cdn_carrier", "ws", c.CDNCarrier != ""},
+		{"http_direct_origin", "ws", c.HTTPDirectOrigin != ""},
 		{"http_streams", "ws", c.HTTPStreams != 0},
 		{"http_up_workers", "ws", c.HTTPUpWorkers != 0},
 		{"http_up_batch_kb", "ws", c.HTTPUpBatchKB != 0},
