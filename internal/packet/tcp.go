@@ -304,6 +304,8 @@ type TCP struct {
 	httpc            bool
 	httpcMode        string
 	httpDirectOrigin string
+	httpDirectUpload bool
+	downloads        sync.Map
 	httpSrv          atomic.Pointer[http.Server]
 	httpcMu          sync.Mutex
 	httpcSessions    map[string]*httpcSession
@@ -345,6 +347,8 @@ type TCP struct {
 func (b *TCP) SetSourceIP(ip string) { b.bindIP = ip }
 
 func (b *TCP) SetHTTPDirectOrigin(addr string) { b.httpDirectOrigin = addr }
+
+func (b *TCP) SetHTTPDirectUpload(enabled bool) { b.httpDirectUpload = enabled }
 
 func (b *TCP) SetPeerPool(pp *PeerPool) {
 	b.pp = pp

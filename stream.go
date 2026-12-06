@@ -50,6 +50,7 @@ func dialStream(cfg *Config, dev *tun.Device, cryptoOn, lead bool) (*packet.TCP,
 func setupClient(b any, cfg *Config, lead bool) {
 	if tcp, ok := b.(*packet.TCP); ok {
 		tcp.SetHTTPDirectOrigin(cfg.HTTPDirectOrigin)
+		tcp.SetHTTPDirectUpload(cfg.HTTPDirectUpload)
 	}
 	logf := log.Printf
 	if !lead {
