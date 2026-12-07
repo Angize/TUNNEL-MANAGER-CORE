@@ -29,7 +29,7 @@ func (b *TCP) usesDownloadRanges() bool {
 }
 
 func (b *TCP) httpCarrierHandler() bool {
-	return b.httpc || b.cdnDownloadMode == "chunked"
+	return b.httpc || b.cdnDownloadMode == "chunked" || b.cdnPaths.up != ""
 }
 
 func (b *TCP) framedDownload() bool {
@@ -65,28 +65,12 @@ func (b *TCP) serveDownloadFrame(w http.ResponseWriter, r *http.Request, state *
 		}
 		return
 	}
-	if r.Method != http.MethodGet || !wsUpgradeForUs(r, b.wsPath) {
-		http.NotFound(w, r)
-		return
-	}
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "upgrade unavailable", http.StatusBadRequest)
-		return
-	}
-	conn, rw, err := hj.Hijack()
+	ws, err := b.upgradePathWS(w, r)
 	if err != nil {
 		return
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(writeTimeout))
-	if _, err = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n", wsAccept(r.Header.Get("Sec-WebSocket-Key"))); err != nil {
-		return
-	}
-	if err = rw.Flush(); err != nil {
-		return
-	}
-	ws := &wsConn{Conn: conn, r: rw.Reader}
+	defer ws.Close()
+	ws.SetDeadline(time.Now().Add(writeTimeout))
 	if writeDownloadFrame(ws, r, state) == nil {
 		ws.writeWSFrame(8, nil)
 	}

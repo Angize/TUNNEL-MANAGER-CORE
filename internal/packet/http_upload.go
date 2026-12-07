@@ -226,3 +226,13 @@ func (u *httpcUp) sendRange(ctx context.Context, seq uint64, data []byte, budget
 		return fmt.Errorf("httpc: upload HTTP %d", resp.StatusCode)
 	}
 }
+
+func (q *reseq) deliverParts(seq, repair uint64, split int, data []byte, own *[]byte) bool {
+	if split > 0 {
+		if !q.deliver(repair, data[split:], nil) {
+			return false
+		}
+		data = data[:split]
+	}
+	return q.deliver(seq, data, own)
+}

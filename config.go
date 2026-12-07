@@ -195,6 +195,8 @@ type Config struct {
 	HTTPDirectOrigin string `json:"http_direct_origin"`
 	HTTPDirectUpload bool   `json:"http_direct_upload"`
 	CDNDownloadMode  string `json:"cdn_download_mode"`
+	CDNUplink        string `json:"cdn_uplink"`
+	CDNDownlink      string `json:"cdn_downlink"`
 
 	HTTPUpWorkers int `json:"http_up_workers"`
 	HTTPUpBatchKB int `json:"http_up_batch_kb"`
@@ -558,6 +560,11 @@ func (c *Config) validate() error {
 			return errors.New("raw transport requires crypto enabled (the AEAD both encrypts and authenticates each raw packet)")
 		}
 	case "ws":
+		if c.CDNUplink != "" || c.CDNDownlink != "" {
+			if !packet.ValidCDNPath(c.CDNUplink) || !packet.ValidCDNPath(c.CDNDownlink) || c.HTTPDirectOrigin == "" || c.HTTPDirectUpload || c.CDNDownloadMode != "" {
+				return errors.New("cdn_uplink and cdn_downlink require a shared origin and two paths: direct, stream or chunked")
+			}
+		}
 		if c.CDNDownloadMode != "" {
 			if c.CDNDownloadMode != "stream" && c.CDNDownloadMode != "chunked" {
 				return errors.New("cdn_download_mode must be stream or chunked")
@@ -577,7 +584,7 @@ func (c *Config) validate() error {
 				return err
 			}
 		}
-		if c.WSTLS && c.Role == "client" && c.WSHost == "" && len(c.WSEdgeIPs) == 0 {
+		if c.WSTLS && c.Role == "client" && c.WSHost == "" && len(c.WSEdgeIPs) == 0 && !(c.CDNUplink == "direct" && c.CDNDownlink == "direct") {
 			return errors.New("ws_tls requires ws_host (the TLS SNI / fronting domain)")
 		}
 
@@ -723,6 +730,8 @@ func (c *Config) validate() error {
 		{"http_direct_origin", "ws", c.HTTPDirectOrigin != ""},
 		{"http_direct_upload", "ws", c.HTTPDirectUpload},
 		{"cdn_download_mode", "ws", c.CDNDownloadMode != ""},
+		{"cdn_uplink", "ws", c.CDNUplink != ""},
+		{"cdn_downlink", "ws", c.CDNDownlink != ""},
 		{"http_streams", "ws", c.HTTPStreams != 0},
 		{"http_up_workers", "ws", c.HTTPUpWorkers != 0},
 		{"http_up_batch_kb", "ws", c.HTTPUpBatchKB != 0},

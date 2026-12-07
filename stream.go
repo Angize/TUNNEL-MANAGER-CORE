@@ -52,6 +52,7 @@ func setupClient(b any, cfg *Config, lead bool) {
 		tcp.SetHTTPDirectOrigin(cfg.HTTPDirectOrigin)
 		tcp.SetHTTPDirectUpload(cfg.HTTPDirectUpload)
 		tcp.SetCDNDownloadMode(cfg.CDNDownloadMode)
+		tcp.SetCDNPaths(cfg.CDNUplink, cfg.CDNDownlink)
 	}
 	logf := log.Printf
 	if !lead {

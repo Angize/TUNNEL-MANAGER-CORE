@@ -71,12 +71,17 @@ func (b *TCP) dialSplitStream() (net.Conn, string, string, error) {
 	if b.httpDirectUpload {
 		reader, writer = edge, direct
 	}
+	return pairStreamConnections(reader, writer, b.psk, addr, label)
+}
+
+func pairStreamConnections(reader, writer net.Conn, psk, addr, label string) (net.Conn, string, string, error) {
+	var err error
 	id := randSID()
 	deadline := time.Now().Add(handshakeTimeout)
 	reader.SetWriteDeadline(deadline)
 	writer.SetWriteDeadline(deadline)
-	if _, err = io.WriteString(reader, splitTicket(b.psk, id, 'r')); err == nil {
-		_, err = io.WriteString(writer, splitTicket(b.psk, id, 'w'))
+	if _, err = io.WriteString(reader, splitTicket(psk, id, 'r')); err == nil {
+		_, err = io.WriteString(writer, splitTicket(psk, id, 'w'))
 	}
 	if err != nil {
 		reader.Close()
