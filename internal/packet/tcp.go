@@ -306,6 +306,7 @@ type TCP struct {
 	httpDirectOrigin string
 	httpDirectUpload bool
 	downloads        sync.Map
+	splitWaiting     sync.Map
 	httpSrv          atomic.Pointer[http.Server]
 	httpcMu          sync.Mutex
 	httpcSessions    map[string]*httpcSession
@@ -727,13 +728,13 @@ func (b *TCP) sniGroupHosts(g string) map[string]bool {
 	return out
 }
 
-func ListenWS(listenAddr string, dev *tun.Device, obfs, cryptoOn bool, psk, cipher, wsPath string, tlsCfg *tls.Config, httpc bool, directOrigin string, extra ...*tun.Device) (*TCP, error) {
-	ln, err := serverListen(listenAddr, tlsCfg, directOrigin != "")
+func ListenWS(listenAddr string, dev *tun.Device, obfs, cryptoOn bool, psk, cipher, wsPath string, tlsCfg *tls.Config, carrier string, directOrigin string, extra ...*tun.Device) (*TCP, error) {
+	ln, err := serverListen(listenAddr, tlsCfg, directOrigin != "", carrier)
 	if err != nil {
 		return nil, err
 	}
 	return &TCP{dev: dev, cryptoOn: cryptoOn, cipher: cipher, obfs: obfs, psk: psk,
-		ws: true, httpc: httpc, httpDirectOrigin: directOrigin, wsPath: wsPath, addr: listenAddr, lns: []net.Listener{ln}, closeCh: make(chan struct{}),
+		ws: true, httpc: carrier == "http" || carrier == "grpc", httpcMode: carrier, httpDirectOrigin: directOrigin, wsPath: wsPath, addr: listenAddr, lns: []net.Listener{ln}, closeCh: make(chan struct{}),
 		preAuth: make(chan struct{}, maxPreAuthConns), httpcSessions: make(map[string]*httpcSession), extra: extra}, nil
 }
 
@@ -935,6 +936,12 @@ func (b *TCP) handleServerConn(conn net.Conn) {
 		}
 		conn = tconn
 	}
+	if b.splitStream() {
+		conn = b.acceptSplitLeg(conn)
+		if conn == nil {
+			return
+		}
+	}
 	cf := b.newFramer(conn)
 	if !b.cryptoOn {
 		log.Printf("core/tcp: peer connected from %s (clear)", conn.RemoteAddr())
@@ -1070,7 +1077,7 @@ func (b *TCP) tlsToEdge(conn net.Conn, dialAddr, host string, ech []byte, budget
 	return nil, err
 }
 
-func uEdgeHandshake(conn net.Conn, host string, ech []byte, roots *x509.CertPool, alpn []string, goFingerprint bool, budget time.Duration) (net.Conn, error) {
+func uEdgeHandshake(conn net.Conn, host string, ech []byte, roots *x509.CertPool, alpn []string, http2Edge bool, budget time.Duration) (net.Conn, error) {
 	cfg := &utls.Config{ServerName: host}
 	if roots != nil {
 		cfg.RootCAs = roots
@@ -1090,7 +1097,7 @@ func uEdgeHandshake(conn net.Conn, host string, ech []byte, roots *x509.CertPool
 	}
 	var uc *utls.UConn
 	var err error
-	if goFingerprint {
+	if http2Edge {
 		cfg.NextProtos = alpn
 		uc = utls.UClient(conn, cfg, utls.HelloGolang)
 	} else {
@@ -1113,9 +1120,13 @@ func uEdgeHandshake(conn net.Conn, host string, ech []byte, roots *x509.CertPool
 		return nil, err
 	}
 
-	if echRejected {
+	if echRejected || len(ech) != 0 && !uc.ConnectionState().ECHAccepted {
 		uc.Close()
-		return nil, errors.New("ech-reject: handshake completed with an unverified outer certificate")
+		return nil, errors.New("ech-reject: edge did not accept ECH")
+	}
+	if http2Edge && uc.ConnectionState().NegotiatedProtocol != "h2" {
+		uc.Close()
+		return nil, errors.New("gRPC edge did not negotiate HTTP/2")
 	}
 	conn.SetDeadline(time.Time{})
 	return uc, nil
@@ -1220,25 +1231,33 @@ func (b *TCP) establishWS() (net.Conn, string, string, error) {
 	if err != nil {
 		return nil, "", "", err
 	}
-	conn, err := b.dialBand(connectTimeout, dialAddr)
+	conn, err := b.dialWSOnce(dialAddr, host, ech, b.wsTLS)
 	if err != nil {
 		return nil, dialAddr, "", err
 	}
+	return conn, dialAddr, activeLabel(dialAddr, host), nil
+}
+
+func (b *TCP) dialWSOnce(dialAddr, host string, ech []byte, useTLS bool) (net.Conn, error) {
+	conn, err := b.dialBand(connectTimeout, dialAddr)
+	if err != nil {
+		return nil, err
+	}
 
 	b.sendTCPFakes(conn)
-	if b.wsTLS {
+	if useTLS {
 		tc, terr := b.tlsToEdge(conn, dialAddr, host, ech, handshakeTimeout)
 		if terr != nil {
-			return nil, dialAddr, "", stageErr{stageTLS, terr}
+			return nil, stageErr{stageTLS, terr}
 		}
 		conn = tc
 	}
 	r, werr := wsClientHandshake(conn, host, b.wsPath, time.Now().Add(handshakeTimeout))
 	if werr != nil {
 		conn.Close()
-		return nil, dialAddr, "", werr
+		return nil, werr
 	}
-	return &wsConn{Conn: conn, r: r, client: true}, dialAddr, activeLabel(dialAddr, host), nil
+	return &wsConn{Conn: conn, r: r, client: true}, nil
 }
 
 const (
@@ -1494,7 +1513,9 @@ func (b *TCP) dialCarrier() (net.Conn, string, string, error) {
 		var c net.Conn
 		var edge, combo string
 		var err error
-		if b.httpc {
+		if b.splitStream() {
+			c, edge, combo, err = b.dialSplitStream()
+		} else if b.httpc {
 			c, edge, combo, err = b.establishHTTPC()
 		} else {
 			c, edge, combo, err = b.establishWS()

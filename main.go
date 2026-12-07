@@ -162,11 +162,11 @@ func main() {
 					tlsTag = " +tls+ech"
 				}
 			}
-			carrier := "ws"
-			if cfg.cdnIsHTTP() {
-				carrier = "http"
+			carrier := cfg.CDNCarrier
+			if carrier == "" {
+				carrier = "ws"
 			}
-			b, err = packet.ListenWS(cfg.Listen, dev, cfg.Obfs, cryptoOn, cfg.Crypto.PSK, cfg.Crypto.Cipher, cfg.WSPath, srvTLS, cfg.cdnIsHTTP(), cfg.HTTPDirectOrigin, devs[1:]...)
+			b, err = packet.ListenWS(cfg.Listen, dev, cfg.Obfs, cryptoOn, cfg.Crypto.PSK, cfg.Crypto.Cipher, cfg.WSPath, srvTLS, carrier, cfg.HTTPDirectOrigin, devs[1:]...)
 			if err == nil {
 				log.Printf("tnl-core: listening (core/%s%s%s) on %s", carrier, obfsTag, tlsTag, cfg.Listen)
 			}

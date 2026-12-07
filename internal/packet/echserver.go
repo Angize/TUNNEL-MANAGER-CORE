@@ -56,7 +56,7 @@ func (c *originConn) Write(p []byte) (int, error) {
 	return conn.Write(p)
 }
 
-func serverListen(addr string, tlsCfg *tls.Config, split bool) (net.Listener, error) {
+func serverListen(addr string, tlsCfg *tls.Config, split bool, carrier string) (net.Listener, error) {
 	if split {
 		cert, err := tlscover.SelfSignedCert("tunnel-origin")
 		if err != nil {
@@ -66,7 +66,11 @@ func serverListen(addr string, tlsCfg *tls.Config, split bool) (net.Listener, er
 		if err != nil {
 			return nil, err
 		}
-		return &originListener{ln, &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}}, nil
+		protos := []string{"http/1.1"}
+		if carrier == "grpc" {
+			protos = []string{"h2"}
+		}
+		return &originListener{ln, &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12, NextProtos: protos}}, nil
 	}
 	ln, err := listenTCP(addr)
 	if err != nil || tlsCfg == nil {
