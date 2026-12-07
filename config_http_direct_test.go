@@ -11,17 +11,20 @@ func TestHTTPDirectOriginConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	base.applyDefaults()
-	if err := base.validate(); err != nil {
-		t.Fatal(err)
+	for _, carrier := range []string{"", "ws", "http", "grpc"} {
+		for _, upload := range []bool{false, true} {
+			cfg := base
+			cfg.CDNCarrier, cfg.HTTPDirectUpload = carrier, upload
+			if err := cfg.validate(); err != nil {
+				t.Fatalf("carrier=%q direct upload=%v: %v", carrier, upload, err)
+			}
+		}
 	}
 	base.HTTPDirectUpload = true
-	if err := base.validate(); err != nil {
-		t.Fatal(err)
-	}
 	for reason, mutate := range map[string]func(*Config){
 		"missing direct origin": func(c *Config) { c.HTTPDirectOrigin = "" },
 		"server upload flag":    func(c *Config) { c.Role = "server" },
-		"wrong carrier":         func(c *Config) { c.CDNCarrier = "grpc" },
+		"wrong carrier":         func(c *Config) { c.CDNCarrier = "invalid" },
 		"unencrypted tunnel":    func(c *Config) { c.Crypto.Enabled = false },
 		"unencrypted edge":      func(c *Config) { c.WSTLS = false },
 		"unresolved origin":     func(c *Config) { c.HTTPDirectOrigin = "cdn.example.org:443" },

@@ -389,101 +389,73 @@ func (b *TCP) establishHTTPC() (net.Conn, string, string, error) {
 }
 
 func (b *TCP) dialHTTPCOnce(dialAddr, host string, ech []byte) (net.Conn, error) {
-	if b.httpDirectUpload {
+	if b.httpDirectUpload && b.httpcMode != "grpc" {
 		return b.dialUploadSession(dialAddr, host, ech)
 	}
-	h2 := b.httpcMode == "grpc" && b.wsTLS
+	return b.dialHTTPCEndpoint(dialAddr, host, ech, b.wsTLS)
+}
 
-	rawDial := func(ctx context.Context) (net.Conn, error) {
-		return dialFromBand(ctx, func() *net.Dialer { return b.dialer(connectTimeout) }, dialAddr)
-	}
+type sessionSocket struct {
+	net.Conn
+	stop func() bool
+}
 
-	var dialedMu sync.Mutex
-	var dialed []net.Conn
-	track := func(c net.Conn) net.Conn {
-		if c != nil {
-			dialedMu.Lock()
-			dialed = append(dialed, c)
-			dialedMu.Unlock()
-		}
-		return c
-	}
-	forceClose := func() {
-		dialedMu.Lock()
-		conns := dialed
-		dialed = nil
-		dialedMu.Unlock()
-		for _, c := range conns {
-			c.Close()
-		}
-	}
+func (c *sessionSocket) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
 
+func (b *TCP) dialHTTPCEndpoint(dialAddr, host string, ech []byte, useTLS bool) (net.Conn, error) {
+	h2 := b.httpcMode == "grpc"
+	session, cancel := context.WithCancel(context.Background())
 	var rt http.RoundTripper
 	var closeIdle func()
-	if b.wsTLS {
-		var alpn []string
-		if h2 {
-			alpn = []string{"h2"}
-		} else {
-			alpn = []string{"http/1.1"}
+	dial := func(ctx context.Context) (net.Conn, error) {
+		raw, err := dialFromBand(ctx, func() *net.Dialer { return b.dialer(connectTimeout) }, dialAddr)
+		if err != nil {
+			return nil, err
 		}
-		dialTLS := func(ctx context.Context) (net.Conn, error) {
-			c, err := rawDial(ctx)
-			if err != nil {
-				return nil, err
+		c := &sessionSocket{Conn: raw, stop: context.AfterFunc(session, func() { raw.Close() })}
+		if useTLS {
+			alpn := []string{"http/1.1"}
+			if h2 {
+				alpn = []string{"h2"}
 			}
-
-			uc, err := uEdgeHandshake(b.fragWrap(c, host, ech), host, ech, b.wsRoots, alpn, h2, handshakeTimeout)
+			secured, err := uEdgeHandshake(b.fragWrap(raw, host, ech), host, ech, b.wsRoots, alpn, h2, handshakeTimeout)
 			if err != nil {
 				c.Close()
 				return nil, stageErr{stageTLS, err}
 			}
-			_ = c.SetDeadline(time.Time{})
-			track(c)
-			return uc, nil
+			c.Conn = secured
 		}
-		if h2 {
-			h2t := &http2.Transport{
-				DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-					return dialTLS(ctx)
-				},
-
-				DisableCompression: true,
-			}
-			rt, closeIdle = h2t, func() { h2t.CloseIdleConnections(); forceClose() }
-		} else {
-			tr := &http.Transport{
-				DialTLSContext:      func(ctx context.Context, _, _ string) (net.Conn, error) { return dialTLS(ctx) },
-				MaxIdleConns:        upWorkers * 4,
-				MaxIdleConnsPerHost: upWorkers * 2,
-				IdleConnTimeout:     90 * time.Second,
-			}
-			rt, closeIdle = tr, func() { tr.CloseIdleConnections(); forceClose() }
-		}
-	} else {
-		tr := &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				c, err := rawDial(ctx)
-				if err != nil {
-					return nil, err
-				}
-				return track(c), nil
-			},
-			MaxIdleConns:        upWorkers * 4,
-			MaxIdleConnsPerHost: upWorkers * 2,
-			IdleConnTimeout:     90 * time.Second,
-		}
-		rt, closeIdle = tr, func() { tr.CloseIdleConnections(); forceClose() }
+		return c, nil
 	}
-
+	if h2 {
+		tr := &http2.Transport{
+			AllowHTTP:          !useTLS,
+			DisableCompression: true,
+			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+				return dial(ctx)
+			},
+		}
+		rt, closeIdle = tr, tr.CloseIdleConnections
+	} else {
+		tr := &http.Transport{MaxIdleConns: upWorkers * 4, MaxIdleConnsPerHost: upWorkers * 2, IdleConnTimeout: 90 * time.Second}
+		connect := func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) }
+		if useTLS {
+			tr.DialTLSContext = connect
+		} else {
+			tr.DialContext = connect
+		}
+		rt, closeIdle = tr, tr.CloseIdleConnections
+	}
 	scheme := "http"
-	if b.wsTLS {
+	if useTLS {
 		scheme = "https"
 	}
 	sid := randSID()
 	base := scheme + "://" + host + b.wsPath
 	hc := &http.Client{Transport: rt}
-	ctx, cancel := context.WithCancel(context.Background())
 	setHdr := browserHeaders
 	if b.httpcMode == "grpc" {
 		setHdr = grpcHeaders
@@ -493,11 +465,12 @@ func (b *TCP) dialHTTPCOnce(dialAddr, host string, ech []byte) (net.Conn, error)
 	var err error
 	switch b.httpcMode {
 	case "grpc":
-		conn, err = b.dialHTTPCGrpc(hc, closeIdle, ctx, cancel, base, sid, dialAddr, setHdr)
+		conn, err = b.dialHTTPCGrpc(hc, closeIdle, session, cancel, base, sid, dialAddr, setHdr)
 	default:
-		conn, err = b.dialHTTPCPost(hc, closeIdle, ctx, cancel, base, sid, dialAddr, setHdr)
+		conn, err = b.dialHTTPCPost(hc, closeIdle, session, cancel, base, sid, dialAddr, setHdr)
 	}
 	if err != nil {
+		cancel()
 		closeIdle()
 	}
 	return conn, err
@@ -927,21 +900,29 @@ func readPostBody(r *http.Request, pool bool) ([]byte, *[]byte, error) {
 }
 
 func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
-	if b.httpDirectOrigin != "" && r.URL.Query().Has("download") {
-		b.handleDownload(w, r)
-		return
+	grpc := r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
+	if b.httpDirectOrigin != "" {
+		if b.httpcMode == "grpc" {
+			if r.ProtoMajor != 2 || !grpc {
+				http.NotFound(w, r)
+				return
+			}
+		} else if r.URL.Query().Has("download") {
+			b.handleDownload(w, r)
+			return
+		} else if grpc {
+			http.NotFound(w, r)
+			return
+		}
 	}
+
 	sid := r.URL.Query().Get("s")
 	if len(sid) != 32 || strings.Trim(sid, "0123456789abcdef") != "" {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
 
-	if r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
-		if b.httpDirectOrigin != "" {
-			http.NotFound(w, r)
-			return
-		}
+	if grpc {
 		b.serveHTTPCGrpc(w, r, sid)
 		return
 	}

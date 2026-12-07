@@ -561,8 +561,8 @@ func (c *Config) validate() error {
 			return errors.New("http_direct_upload needs a client with http_direct_origin")
 		}
 		if c.HTTPDirectOrigin != "" {
-			if c.CDNCarrier != "http" || !c.Crypto.Enabled || c.SrvCert != "" || (c.Role == "client" && !c.WSTLS) {
-				return errors.New("http_direct_origin requires encrypted HTTP with TLS at the CDN and a plain HTTP origin")
+			if !c.Crypto.Enabled || c.SrvCert != "" || (c.Role == "client" && !c.WSTLS) {
+				return errors.New("direct transport requires tunnel encryption, CDN TLS and the shared origin listener")
 			}
 			if err := validatePoolEndpoint("http_direct_origin", c.HTTPDirectOrigin, true); err != nil {
 				return err

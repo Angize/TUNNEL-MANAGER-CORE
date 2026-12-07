@@ -15,8 +15,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	utls "github.com/refraction-networking/utls"
 )
 
 type downloadSockets struct {
@@ -344,10 +342,6 @@ func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error)
 		if e != nil {
 			raw.Close()
 			return nil, e
-		}
-		if len(ech) > 0 && !conn.(*utls.UConn).ConnectionState().ECHAccepted {
-			conn.Close()
-			return nil, fmt.Errorf("CDN did not accept ECH")
 		}
 		stats.handshakes.Add(1)
 		return conn, nil

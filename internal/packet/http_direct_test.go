@@ -95,7 +95,7 @@ func TestOrdinaryHTTPStillUsesOneEdge(t *testing.T) {
 }
 
 func TestHTTPDirectReturnOneOriginPort(t *testing.T) {
-	server, err := ListenWS("127.0.0.1:0", nil, false, true, "one-port-secret", "aes-256-gcm", "/transfer", nil, true, "enabled")
+	server, err := ListenWS("127.0.0.1:0", nil, false, true, "one-port-secret", "aes-256-gcm", "/transfer", nil, "http", "enabled")
 	if err != nil {
 		t.Fatal(err)
 	}
