@@ -2,8 +2,10 @@ package packet
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -186,5 +188,58 @@ func TestDownloadSessionProofsAreNotInterchangeable(t *testing.T) {
 		if w.Code != tt.want {
 			t.Fatalf("%s: got %d, want %d", tt.method, w.Code, tt.want)
 		}
+	}
+}
+
+func TestChunkRequestsShareDialBudgetWithWarmSockets(t *testing.T) {
+	session, stop := context.WithCancel(context.Background())
+	defer stop()
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	pool := &downloadSockets{
+		ctx: session, ready: make(chan net.Conn), slots: make(chan struct{}, 2),
+		dial: func(ctx context.Context) (net.Conn, error) {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				a, b := net.Pipe()
+				b.Close()
+				return a, nil
+			}
+		},
+	}
+	pool.prepare(2)
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("warm dial did not start")
+		}
+	}
+	ctx, cancel := context.WithTimeout(session, 30*time.Millisecond)
+	defer cancel()
+	if c, err := pool.take(ctx); err != context.DeadlineExceeded {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("waiting caller got %v", err)
+	}
+	select {
+	case <-started:
+		t.Fatal("a client request dialed beyond the warm socket budget")
+	default:
+	}
+	close(release)
+	c, err := pool.take(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	select {
+	case <-started:
+		t.Fatal("the first waiting caller did not consume a warm socket")
+	default:
 	}
 }
