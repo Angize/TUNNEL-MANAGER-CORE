@@ -67,6 +67,9 @@ func (c *httpcConn) Read(p []byte) (int, error) {
 }
 
 func (c *httpcConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	return c.aw.write(p, c.wdl.Load())
 }
 
@@ -970,12 +973,30 @@ func readPostBody(r *http.Request, pool bool) ([]byte, *[]byte, error) {
 }
 
 func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
-	grpc := r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
-	if b.httpDirectOrigin != "" {
-		if b.usesDownloadRanges() && r.URL.Query().Has("download") {
-			b.handleDownload(w, r)
+	if b.cdnPaths.up != "" {
+		if r.URL.Path != b.wsPath {
+			http.NotFound(w, r)
 			return
 		}
+		q := r.URL.Query()
+		switch {
+		case b.cdnPaths.down == "chunked" && q.Has("download"):
+			b.servePathDownload(w, r)
+			return
+		case b.cdnPaths.up == "chunked" && q.Has("upload"):
+			b.servePathUpload(w, r)
+			return
+		case !b.httpc:
+			b.servePathWS(w, r)
+			return
+		}
+	}
+	grpc := r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
+	if b.usesDownloadRanges() && r.URL.Query().Has("download") {
+		b.handleDownload(w, r)
+		return
+	}
+	if b.httpDirectOrigin != "" || b.cdnPaths.up != "" {
 		if b.httpcMode == "grpc" {
 			if r.ProtoMajor != 2 || !grpc {
 				http.NotFound(w, r)
@@ -1019,14 +1040,7 @@ func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "", http.StatusBadRequest)
 			return
 		}
-		if split > 0 {
-			if !s.up.deliver(repair, data[split:], nil) {
-				http.Error(w, "", http.StatusBadRequest)
-				return
-			}
-			data = data[:split]
-		}
-		if !s.up.deliver(seq, data, own) {
+		if !s.up.deliverParts(seq, repair, split, data, own) {
 			http.Error(w, "", http.StatusBadRequest)
 			return
 		}
@@ -1067,7 +1081,7 @@ func (b *TCP) runHTTPCServer() {
 		h2s.MaxUploadBufferPerStream = int32(n)
 	}
 	srv := &http.Server{Handler: h2c.NewHandler(mux, h2s)}
-	if b.httpDirectOrigin != "" {
+	if b.httpDirectOrigin != "" || b.cdnPaths.up != "" {
 		srv.ReadHeaderTimeout = httpcHeaderWait
 	}
 	b.httpSrv.Store(srv)

@@ -305,6 +305,8 @@ type TCP struct {
 	httpcMode        string
 	httpDirectOrigin string
 	httpDirectUpload bool
+	cdnPaths         cdnPaths
+	uploads          sync.Map
 	cdnDownloadMode  string
 	downloads        sync.Map
 	splitWaiting     sync.Map
@@ -939,9 +941,16 @@ func (b *TCP) handleServerConn(conn net.Conn) {
 		}
 		conn = tconn
 	}
-	if b.splitStream() {
+	if b.splitStream() || b.cdnPaths.pair() {
 		conn = b.acceptSplitLeg(conn)
 		if conn == nil {
+			return
+		}
+	}
+	if b.cdnPaths.chunked() {
+		var err error
+		conn, err = b.acceptChunkSession(conn)
+		if err != nil {
 			return
 		}
 	}
@@ -1516,7 +1525,9 @@ func (b *TCP) dialCarrier() (net.Conn, string, string, error) {
 		var c net.Conn
 		var edge, combo string
 		var err error
-		if b.splitStream() {
+		if b.cdnPaths.up != "" {
+			c, edge, combo, err = b.dialCDNPaths()
+		} else if b.splitStream() {
 			c, edge, combo, err = b.dialSplitStream()
 		} else if b.httpCarrierHandler() {
 			c, edge, combo, err = b.establishHTTPC()

@@ -341,7 +341,10 @@ func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error)
 		cancel()
 		return nil, err
 	}
-	stats := &downloadStats{}
+	return b.attachDownload(ctx, cancel, c, br, sid, addr, host, ech)
+}
+
+func (b *TCP) cdnSockets(ctx context.Context, addr, host string, ech []byte, workers int, stats *downloadStats) *downloadSockets {
 	alpn := []string{"http/1.1"}
 	grpc := b.httpcMode == "grpc"
 	if grpc {
@@ -366,10 +369,18 @@ func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error)
 			raw.Close()
 			return nil, e
 		}
-		stats.handshakes.Add(1)
+		if stats != nil {
+			stats.handshakes.Add(1)
+		}
 		return conn, nil
 	}
-	sockets := &downloadSockets{ctx: ctx, ready: make(chan net.Conn), slots: make(chan struct{}, downloadWorkers), dial: dial}
+	return &downloadSockets{ctx: ctx, ready: make(chan net.Conn), slots: make(chan struct{}, workers), dial: dial}
+}
+
+func (b *TCP) attachDownload(ctx context.Context, cancel context.CancelFunc, c net.Conn, br io.Reader, sid, addr, host string, ech []byte) (net.Conn, error) {
+	var err error
+	stats := &downloadStats{}
+	sockets := b.cdnSockets(ctx, addr, host, ech, downloadWorkers, stats)
 	tr := &http.Transport{DisableCompression: true, DisableKeepAlives: true, MaxConnsPerHost: downloadWorkers + 8, DialTLSContext: func(try context.Context, _, _ string) (net.Conn, error) { return sockets.take(try) }}
 	hc := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	key := downloadKey(b.psk, "read", sid)
