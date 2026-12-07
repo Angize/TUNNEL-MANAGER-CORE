@@ -188,7 +188,8 @@ const (
 var (
 	maxUpBatch = 512 << 10
 
-	upWorkers = 8
+	upWorkers          = 8
+	chunkUploadWorkers = 48
 
 	upMinGap time.Duration
 )
@@ -196,6 +197,7 @@ var (
 func SetHTTPUpstream(workers, batchKB, ratePerSec int) {
 	if workers > 0 {
 		upWorkers = workers
+		chunkUploadWorkers = workers
 	}
 	if batchKB > 0 {
 		maxUpBatch = max(batchKB, 8) << 10

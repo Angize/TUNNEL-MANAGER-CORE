@@ -57,7 +57,17 @@ func (p *downloadSockets) take(ctx context.Context) (net.Conn, error) {
 		return c, nil
 	default:
 	}
-	return p.dial(ctx)
+	select {
+	case c := <-p.ready:
+		return c, nil
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+		return p.dial(ctx)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.ctx.Done():
+		return nil, p.ctx.Err()
+	}
 }
 
 type downPiece struct {

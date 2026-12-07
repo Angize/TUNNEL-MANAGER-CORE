@@ -121,7 +121,7 @@ func (b *TCP) dialCDNPathsOnce(p cdnPaths, addr, host string, ech []byte) (net.C
 func (b *TCP) openChunkPaths(ctx context.Context, cancel context.CancelFunc, base net.Conn, sid, addr, host string, ech []byte) (net.Conn, error) {
 	c := base
 	if b.cdnPaths.up == "chunked" {
-		sockets := b.cdnSockets(ctx, addr, host, ech, upWorkers, nil)
+		sockets := b.cdnSockets(ctx, addr, host, ech, chunkUploadWorkers, nil)
 		tr := &http.Transport{DisableCompression: true, DisableKeepAlives: true, DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return sockets.take(ctx) }}
 		hc := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		if b.framedDownload() {
@@ -129,7 +129,7 @@ func (b *TCP) openChunkPaths(ctx context.Context, cancel context.CancelFunc, bas
 		}
 		link := "https://" + host + b.wsPath + "?upload=" + downloadKey(b.psk, "post", sid) + "&seq="
 		wrapped := &httpcConn{r: base, ra: base.RemoteAddr(), la: base.LocalAddr(), closeFn: func() { cancel(); tr.CloseIdleConnections(); base.Close() }}
-		wrapped.aw = newHTTPCUp(ctx, hc, func(seq uint64) string { return link + strconv.FormatUint(seq, 10) }, browserHeaders, func() { wrapped.Close() }, newCDNUpload(sockets, upWorkers, upMinGap))
+		wrapped.aw = newHTTPCUp(ctx, hc, func(seq uint64) string { return link + strconv.FormatUint(seq, 10) }, browserHeaders, func() { wrapped.Close() }, newCDNUpload(sockets, chunkUploadWorkers, upMinGap))
 		c = wrapped
 	}
 	if b.cdnPaths.down == "chunked" {
