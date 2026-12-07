@@ -177,7 +177,7 @@ type seqChunk struct {
 }
 
 const (
-	MaxHTTPUpWorkers = 16
+	MaxHTTPUpWorkers = 96
 	MaxHTTPUpBatchKB = 512
 	MaxHTTPUpRate    = 1000
 )
@@ -203,11 +203,13 @@ func SetHTTPUpstream(workers, batchKB, ratePerSec int) {
 }
 
 type httpcUp struct {
-	hc     *http.Client
-	ctx    context.Context
-	urlFor func(seq uint64) string
-	setHdr func(*http.Request)
-	ch     chan *[]byte
+	hc       *http.Client
+	ctx      context.Context
+	urlFor   func(seq uint64) string
+	setHdr   func(*http.Request)
+	ch       chan *[]byte
+	parallel *cdnUpload
+	writeMu  sync.Mutex
 
 	mu       sync.Mutex
 	seq      uint64
@@ -221,17 +223,45 @@ type httpcUp struct {
 	once     sync.Once
 }
 
-func newHTTPCUp(ctx context.Context, hc *http.Client, urlFor func(uint64) string, setHdr func(*http.Request), fail func()) *httpcUp {
+func newHTTPCUp(ctx context.Context, hc *http.Client, urlFor func(uint64) string, setHdr func(*http.Request), fail func(), parallel *cdnUpload) *httpcUp {
 	u := &httpcUp{hc: hc, ctx: ctx, urlFor: urlFor, setHdr: setHdr, fail: fail,
-		ch:     make(chan *[]byte, maxUpBatch/1400+2),
-		minGap: upMinGap, maxBatch: maxUpBatch}
-	for i := 0; i < upWorkers; i++ {
+		parallel: parallel,
+		minGap:   upMinGap, maxBatch: maxUpBatch}
+	workers := upWorkers
+	queueSize := u.maxBatch/1400 + 2
+	if parallel != nil {
+		u.maxBatch = min(u.maxBatch, cdnUploadBlock)
+		workers = parallel.workers
+		u.minGap = 0
+		queueSize = max(u.maxBatch/1400+2, workers)
+	}
+	u.ch = make(chan *[]byte, queueSize)
+	for i := 0; i < workers; i++ {
 		go u.worker()
 	}
 	return u
 }
 
 func (u *httpcUp) write(p []byte, deadline int64) (int, error) {
+	if u.parallel == nil {
+		return u.enqueue(p, deadline)
+	}
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+	written := 0
+	for len(p) > u.maxBatch {
+		n, err := u.enqueue(p[:u.maxBatch], deadline)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		p = p[n:]
+	}
+	n, err := u.enqueue(p, deadline)
+	return written + n, err
+}
+
+func (u *httpcUp) enqueue(p []byte, deadline int64) (int, error) {
 	select {
 	case <-u.ctx.Done():
 		return 0, io.ErrClosedPipe
@@ -286,25 +316,42 @@ func (u *httpcUp) next() (seqChunk, bool) {
 			case <-t.C:
 			case <-u.ctx.Done():
 				t.Stop()
+				putChunk(own)
 				return seqChunk{}, false
 			}
 		}
 	}
 	total := len(*own)
 	u.parts = append(u.parts[:0], own)
+	var wait <-chan time.Time
+	if u.parallel != nil && total >= 1000 && total < u.maxBatch {
+		timer := time.NewTimer(2 * time.Millisecond)
+		defer timer.Stop()
+		wait = timer.C
+	}
 drain:
 	for total < u.maxBatch {
+		var more *[]byte
 		select {
-		case more := <-u.ch:
-			if total+len(*more) > u.maxBatch {
-				u.carry = more
+		case more = <-u.ch:
+		default:
+			if wait == nil {
 				break drain
 			}
-			u.parts = append(u.parts, more)
-			total += len(*more)
-		default:
+			select {
+			case more = <-u.ch:
+			case <-wait:
+				break drain
+			case <-u.ctx.Done():
+				break drain
+			}
+		}
+		if total+len(*more) > u.maxBatch {
+			u.carry = more
 			break drain
 		}
+		u.parts = append(u.parts, more)
+		total += len(*more)
 	}
 	if len(u.parts) > 1 {
 		own = getChunk(total)
@@ -335,6 +382,9 @@ func (u *httpcUp) worker() {
 }
 
 func (u *httpcUp) post(sc seqChunk) error {
+	if u.parallel != nil {
+		return u.postRange(sc)
+	}
 	ctx, cancel := context.WithTimeout(u.ctx, writeTimeout)
 	defer cancel()
 	var writing atomic.Int32
@@ -408,6 +458,7 @@ func (c *sessionSocket) Close() error {
 func (b *TCP) dialHTTPCEndpoint(dialAddr, host string, ech []byte, useTLS bool) (net.Conn, error) {
 	h2 := b.httpcMode == "grpc"
 	session, cancel := context.WithCancel(context.Background())
+	var parallel *cdnUpload
 	var rt http.RoundTripper
 	var closeIdle func()
 	dial := func(ctx context.Context) (net.Conn, error) {
@@ -421,7 +472,12 @@ func (b *TCP) dialHTTPCEndpoint(dialAddr, host string, ech []byte, useTLS bool) 
 			if h2 {
 				alpn = []string{"h2"}
 			}
+			stop := context.AfterFunc(ctx, func() { raw.Close() })
 			secured, err := uEdgeHandshake(b.fragWrap(raw, host, ech), host, ech, b.wsRoots, alpn, h2, handshakeTimeout)
+			if !stop() {
+				c.Close()
+				return nil, ctx.Err()
+			}
 			if err != nil {
 				c.Close()
 				return nil, stageErr{stageTLS, err}
@@ -443,7 +499,14 @@ func (b *TCP) dialHTTPCEndpoint(dialAddr, host string, ech []byte, useTLS bool) 
 		tr := &http.Transport{MaxIdleConns: upWorkers * 4, MaxIdleConnsPerHost: upWorkers * 2, IdleConnTimeout: 90 * time.Second}
 		connect := func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) }
 		if useTLS {
-			tr.DialTLSContext = connect
+			if b.httpc && b.httpDirectOrigin != "" && !b.httpDirectUpload && len(ech) > 0 {
+				sockets := &downloadSockets{ctx: session, ready: make(chan net.Conn), slots: make(chan struct{}, upWorkers), dial: dial}
+				parallel = newCDNUpload(sockets, upWorkers, upMinGap)
+				tr.DisableKeepAlives = true
+				tr.DialTLSContext = func(try context.Context, _, _ string) (net.Conn, error) { return sockets.take(try) }
+			} else {
+				tr.DialTLSContext = connect
+			}
 		} else {
 			tr.DialContext = connect
 		}
@@ -467,7 +530,7 @@ func (b *TCP) dialHTTPCEndpoint(dialAddr, host string, ech []byte, useTLS bool) 
 	case "grpc":
 		conn, err = b.dialHTTPCGrpc(hc, closeIdle, session, cancel, base, sid, dialAddr, setHdr)
 	default:
-		conn, err = b.dialHTTPCPost(hc, closeIdle, session, cancel, base, sid, dialAddr, setHdr)
+		conn, err = b.dialHTTPCPost(hc, closeIdle, session, cancel, base, sid, dialAddr, setHdr, parallel)
 	}
 	if err != nil {
 		cancel()
@@ -701,7 +764,7 @@ func (b *TCP) runDownStream(hc *http.Client, ctx context.Context, base, sid stri
 	}
 }
 
-func (b *TCP) dialHTTPCPost(hc *http.Client, closeIdle func(), ctx context.Context, cancel func(), base, sid, dialAddr string, setHdr func(*http.Request)) (net.Conn, error) {
+func (b *TCP) dialHTTPCPost(hc *http.Client, closeIdle func(), ctx context.Context, cancel func(), base, sid, dialAddr string, setHdr func(*http.Request), parallel *cdnUpload) (net.Conn, error) {
 	readClient, readBase, postID := hc, base, sid
 	if b.httpDirectOrigin != "" {
 		noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -746,7 +809,7 @@ func (b *TCP) dialHTTPCPost(hc *http.Client, closeIdle func(), ctx context.Conte
 	for i := 1; i < carrierStreams; i++ {
 		go b.runDownStream(readClient, ctx, readBase, sid, i, setHdr, q, fail)
 	}
-	conn.aw = newHTTPCUp(ctx, hc, urlFor, setHdr, fail)
+	conn.aw = newHTTPCUp(ctx, hc, urlFor, setHdr, fail, parallel)
 	return conn, nil
 }
 
@@ -895,6 +958,9 @@ func readPostBody(r *http.Request, pool bool) ([]byte, *[]byte, error) {
 		}
 		m += k
 		if err == io.EOF {
+			if m != len(buf) {
+				return buf[:m], own, io.ErrUnexpectedEOF
+			}
 			return buf[:m], own, nil
 		}
 		if err != nil {
@@ -941,17 +1007,24 @@ func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		seq, err := strconv.ParseUint(r.URL.Query().Get("seq"), 10, 64)
-		if err != nil {
+		seq, repair, split, err := parseUploadSeq(r.URL.Query().Get("seq"), r.ContentLength)
+		if err != nil || (split > 0 && b.httpDirectOrigin == "") {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		data, own, rerr := readPostBody(r, s.up.due(seq))
+		data, own, rerr := readPostBody(r, split == 0 && s.up.due(seq))
 		if rerr != nil {
 			log.Printf("core/http: truncated upstream chunk seq=%d (%d bytes read): %v — dropping so the client re-dials", seq, len(data), rerr)
 			putChunk(own)
 			http.Error(w, "", http.StatusBadRequest)
 			return
+		}
+		if split > 0 {
+			if !s.up.deliver(repair, data[split:], nil) {
+				http.Error(w, "", http.StatusBadRequest)
+				return
+			}
+			data = data[:split]
 		}
 		if !s.up.deliver(seq, data, own) {
 			http.Error(w, "", http.StatusBadRequest)
