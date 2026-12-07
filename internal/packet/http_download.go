@@ -35,6 +35,7 @@ func downloadKey(psk, purpose, id string) string {
 type downloadBuffer struct {
 	mu                             sync.Mutex
 	data                           []byte
+	block                          uint64
 	base, end, advertised, claimed uint64
 	available                      chan struct{}
 	wake                           chan struct{}
@@ -43,8 +44,8 @@ type downloadBuffer struct {
 	done                           chan struct{}
 }
 
-func newDownloadBuffer() *downloadBuffer {
-	return &downloadBuffer{available: make(chan struct{}, 1), notice: make(chan struct{}, 1), done: make(chan struct{})}
+func newDownloadBuffer(block int) *downloadBuffer {
+	return &downloadBuffer{block: uint64(block), available: make(chan struct{}, 1), notice: make(chan struct{}, 1), done: make(chan struct{})}
 }
 
 func (s *downloadBuffer) acknowledge(n uint64) bool {
@@ -156,7 +157,7 @@ func (s *downloadBuffer) publish(c net.Conn, stop <-chan struct{}) {
 		end := s.end
 		n := end
 		if !tail {
-			n = s.advertised + (end-s.advertised)/downloadBlock*downloadBlock
+			n = s.advertised + (end-s.advertised)/s.block*s.block
 		}
 		changed := n > s.advertised
 		s.advertised = n
@@ -187,7 +188,7 @@ func (s *downloadBuffer) claim(ctx context.Context) (uint64, []byte, bool) {
 		s.mu.Lock()
 		at := max(s.claimed, s.base)
 		if at < s.advertised {
-			n := min(uint64(downloadBlock), s.advertised-at)
+			n := min(s.block, s.advertised-at)
 			s.claimed = at + n
 			data := make([]byte, n)
 			s.readAtLocked(data, at)
@@ -280,7 +281,7 @@ func (b *TCP) handleDownload(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "upgrade unavailable", http.StatusBadRequest)
 			return
 		}
-		state := newDownloadBuffer()
+		state := newDownloadBuffer(b.downloadBlockSize())
 		key := downloadKey(b.psk, "read", id)
 		if _, used := b.downloads.LoadOrStore(key, state); used {
 			http.Error(w, "session exists", http.StatusConflict)
@@ -305,12 +306,17 @@ func (b *TCP) handleDownload(w http.ResponseWriter, r *http.Request) {
 		b.handleServerConn(conn)
 		return
 	}
-	if r.Method != http.MethodGet {
+	value, ok := b.downloads.Load(id)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	value, ok := b.downloads.Load(id)
-	if !ok {
+	state := value.(*downloadBuffer)
+	if b.framedDownload() {
+		b.serveDownloadFrame(w, r, state)
+		return
+	}
+	if r.Method != http.MethodGet {
 		http.NotFound(w, r)
 		return
 	}
@@ -320,30 +326,11 @@ func (b *TCP) handleDownload(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	state := value.(*downloadBuffer)
-	var at uint64
-	var data []byte
-	if q.Has("next") {
-		var ok bool
-		at, data, ok = state.claim(r.Context())
-		if !ok {
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-	} else {
-		start, e1 := strconv.ParseUint(q.Get("at"), 10, 64)
-		n, e2 := strconv.Atoi(q.Get("n"))
-		if e1 != nil || e2 != nil || n < 1 || n > downloadBlock {
-			http.Error(w, "invalid range", http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
-		at = start
-		data = make([]byte, n)
-		if !state.copyRange(data, at) {
-			http.Error(w, "range unavailable", http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
+	at, data, status := state.requestRange(r)
+	if status != http.StatusPartialContent {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
+		return
 	}
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
@@ -352,6 +339,31 @@ func (b *TCP) handleDownload(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Range", rangeText(at, len(data)))
 	w.WriteHeader(http.StatusPartialContent)
 	w.Write(data)
+}
+
+func (state *downloadBuffer) requestRange(r *http.Request) (uint64, []byte, int) {
+	q := r.URL.Query()
+	var at uint64
+	var data []byte
+	if q.Has("next") {
+		var ok bool
+		at, data, ok = state.claim(r.Context())
+		if !ok {
+			return 0, nil, http.StatusNoContent
+		}
+	} else {
+		start, e1 := strconv.ParseUint(q.Get("at"), 10, 64)
+		n, e2 := strconv.Atoi(q.Get("n"))
+		if e1 != nil || e2 != nil || n < 1 || uint64(n) > state.block {
+			return 0, nil, http.StatusRequestedRangeNotSatisfiable
+		}
+		at = start
+		data = make([]byte, n)
+		if !state.copyRange(data, at) {
+			return 0, nil, http.StatusRequestedRangeNotSatisfiable
+		}
+	}
+	return at, data, http.StatusPartialContent
 }
 
 func rangeText(at uint64, n int) string { return fmt.Sprintf("bytes %d-%d/*", at, at+uint64(n)-1) }

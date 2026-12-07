@@ -37,7 +37,7 @@ func (c *splitStreamConn) Close() error {
 }
 
 func (b *TCP) splitStream() bool {
-	return b.httpDirectOrigin != "" && (!b.httpc || b.httpcMode == "grpc")
+	return b.httpDirectOrigin != "" && b.cdnDownloadMode != "chunked" && (!b.httpc || b.httpcMode == "grpc")
 }
 
 func splitTicket(psk, id string, role byte) string {

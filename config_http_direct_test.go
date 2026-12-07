@@ -21,13 +21,16 @@ func TestHTTPDirectOriginConfig(t *testing.T) {
 		}
 	}
 	base.HTTPDirectUpload = true
+	base.CDNDownloadMode = "stream"
 	for reason, mutate := range map[string]func(*Config){
-		"missing direct origin": func(c *Config) { c.HTTPDirectOrigin = "" },
-		"server upload flag":    func(c *Config) { c.Role = "server" },
-		"wrong carrier":         func(c *Config) { c.CDNCarrier = "invalid" },
-		"unencrypted tunnel":    func(c *Config) { c.Crypto.Enabled = false },
-		"unencrypted edge":      func(c *Config) { c.WSTLS = false },
-		"unresolved origin":     func(c *Config) { c.HTTPDirectOrigin = "cdn.example.org:443" },
+		"invalid download mode":    func(c *Config) { c.CDNDownloadMode = "other" },
+		"wrong download direction": func(c *Config) { c.HTTPDirectUpload = false },
+		"missing direct origin":    func(c *Config) { c.HTTPDirectOrigin = "" },
+		"server upload flag":       func(c *Config) { c.Role = "server" },
+		"wrong carrier":            func(c *Config) { c.CDNCarrier = "invalid" },
+		"unencrypted tunnel":       func(c *Config) { c.Crypto.Enabled = false },
+		"unencrypted edge":         func(c *Config) { c.WSTLS = false },
+		"unresolved origin":        func(c *Config) { c.HTTPDirectOrigin = "cdn.example.org:443" },
 	} {
 		cfg := base
 		mutate(&cfg)

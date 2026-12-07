@@ -166,7 +166,7 @@ func main() {
 			if carrier == "" {
 				carrier = "ws"
 			}
-			b, err = packet.ListenWS(cfg.Listen, dev, cfg.Obfs, cryptoOn, cfg.Crypto.PSK, cfg.Crypto.Cipher, cfg.WSPath, srvTLS, carrier, cfg.HTTPDirectOrigin, devs[1:]...)
+			b, err = packet.ListenWS(cfg.Listen, dev, cfg.Obfs, cryptoOn, cfg.Crypto.PSK, cfg.Crypto.Cipher, cfg.WSPath, srvTLS, carrier, cfg.HTTPDirectOrigin, cfg.CDNDownloadMode, devs[1:]...)
 			if err == nil {
 				log.Printf("tnl-core: listening (core/%s%s%s) on %s", carrier, obfsTag, tlsTag, cfg.Listen)
 			}

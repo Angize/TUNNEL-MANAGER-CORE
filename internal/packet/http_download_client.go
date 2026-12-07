@@ -81,13 +81,15 @@ func (q *pieceQueue) Pop() any {
 
 type downloadStats struct{ gets, handshakes, partial, repairs, full, small atomic.Uint64 }
 
-func readDownload(ctx context.Context, h *http.Client, base string, at uint64, count int, stats *downloadStats) (downPiece, error) {
-	id := stats.gets.Add(1)
-	suffix := "&next=" + strconv.FormatUint(id, 10)
+func downloadSuffix(id, at uint64, count int) string {
 	if count > 0 {
-		suffix = "&at=" + strconv.FormatUint(at, 10) + "&n=" + strconv.Itoa(count)
+		return "&at=" + strconv.FormatUint(at, 10) + "&n=" + strconv.Itoa(count)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+suffix, nil)
+	return "&next=" + strconv.FormatUint(id, 10)
+}
+
+func readDownload(ctx context.Context, h *http.Client, link string, at uint64, count int, stats *downloadStats) (downPiece, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
 		return downPiece{}, err
 	}
@@ -137,7 +139,7 @@ func readDownload(ctx context.Context, h *http.Client, base string, at uint64, c
 	return downPiece{at, data[:k]}, err
 }
 
-func receiveDownload(ctx context.Context, h *http.Client, base string, br io.Reader, pw *io.PipeWriter, up *uploadWriter, sockets *downloadSockets, stats *downloadStats) error {
+func receiveDownload(ctx context.Context, fetch func(context.Context, uint64, int) (downPiece, error), block int, br io.Reader, pw *io.PipeWriter, up *uploadWriter, sockets *downloadSockets, stats *downloadStats) error {
 	var limit atomic.Uint64
 	notice := make(chan struct{}, 1)
 	ended := make(chan error, 1)
@@ -175,7 +177,7 @@ func receiveDownload(ctx context.Context, h *http.Client, base string, br io.Rea
 				timeout = 550 * time.Millisecond
 			}
 			attempt, cancel := context.WithTimeout(ctx, timeout)
-			p, e := readDownload(attempt, h, base, at, n, stats)
+			p, e := fetch(attempt, at, n)
 			cancel()
 			if e != nil && n == 0 && len(p.data) == 0 {
 				select {
@@ -241,7 +243,7 @@ func receiveDownload(ctx context.Context, h *http.Client, base string, br io.Rea
 					upto = pending[0].at
 				}
 				if upto > floor {
-					n := min(uint64(downloadBlock), upto-floor)
+					n := min(uint64(block), upto-floor)
 					stats.repairs.Add(1)
 					repairs[floor]++
 					activeRepairs++
@@ -315,6 +317,22 @@ func receiveDownload(ctx context.Context, h *http.Client, base string, br io.Rea
 	}
 }
 
+func checkDownloadSession(ctx context.Context, hc *http.Client, base, key string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"&check=1", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("X-Download-Session") != key {
+		return fmt.Errorf("CDN download session check: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sid := randSID()
@@ -324,6 +342,11 @@ func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error)
 		return nil, err
 	}
 	stats := &downloadStats{}
+	alpn := []string{"http/1.1"}
+	grpc := b.httpcMode == "grpc"
+	if grpc {
+		alpn = []string{"h2"}
+	}
 	dial := func(try context.Context) (net.Conn, error) {
 		lease, endLease := context.WithCancel(try)
 		defer endLease()
@@ -334,7 +357,7 @@ func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error)
 			return nil, e
 		}
 		stop := context.AfterFunc(lease, func() { raw.Close() })
-		conn, e := uEdgeHandshake(b.fragWrap(raw, host, ech), host, ech, b.wsRoots, []string{"http/1.1"}, false, handshakeTimeout)
+		conn, e := uEdgeHandshake(b.fragWrap(raw, host, ech), host, ech, b.wsRoots, alpn, grpc, handshakeTimeout)
 		if !stop() {
 			raw.Close()
 			return nil, lease.Err()
@@ -353,16 +376,17 @@ func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error)
 	base := "https://" + host + b.wsPath + "?download=" + key
 	probe, stop := context.WithTimeout(ctx, handshakeTimeout)
 	defer stop()
-	req, err := http.NewRequestWithContext(probe, http.MethodGet, base+"&check=1", nil)
-	if err == nil {
-		var resp *http.Response
-		resp, err = hc.Do(req)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusNoContent || resp.Header.Get("X-Download-Session") != key {
-				err = fmt.Errorf("CDN download session check: HTTP %d", resp.StatusCode)
-			}
+	fetch := func(try context.Context, at uint64, n int) (downPiece, error) {
+		link := base + downloadSuffix(stats.gets.Add(1), at, n)
+		if b.framedDownload() {
+			return b.readDownloadFrame(try, sockets, link, at, n, stats)
 		}
+		return readDownload(try, hc, link, at, n, stats)
+	}
+	if b.framedDownload() {
+		_, err = b.readDownloadFrame(probe, sockets, base+"&check=1", 0, downloadProbe, stats)
+	} else {
+		err = checkDownloadSession(probe, hc, base, key)
 	}
 	if err != nil {
 		cancel()
@@ -378,7 +402,7 @@ func (b *TCP) dialUploadSession(addr, host string, ech []byte) (net.Conn, error)
 	pr, pw := io.Pipe()
 	conn := &httpcConn{r: pr, aw: up, ra: strAddr(addr), la: c.LocalAddr(), closeFn: func() { cancel(); c.Close(); pw.Close(); tr.CloseIdleConnections() }}
 	go func() {
-		err := receiveDownload(ctx, hc, base, br, pw, up, sockets, stats)
+		err := receiveDownload(ctx, fetch, b.downloadBlockSize(), br, pw, up, sockets, stats)
 		log.Printf("core/http: download ended: %v; bytes=%d requests=%d TLS=%d ECH=%t short=%d repairs=%d full=%d small=%d", err, up.consumed.Load(), stats.gets.Load(), stats.handshakes.Load(), len(ech) > 0, stats.partial.Load(), stats.repairs.Load(), stats.full.Load(), stats.small.Load())
 		pw.CloseWithError(err)
 		conn.Close()

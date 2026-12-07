@@ -194,6 +194,7 @@ type Config struct {
 	CDNCarrier       string `json:"cdn_carrier"`
 	HTTPDirectOrigin string `json:"http_direct_origin"`
 	HTTPDirectUpload bool   `json:"http_direct_upload"`
+	CDNDownloadMode  string `json:"cdn_download_mode"`
 
 	HTTPUpWorkers int `json:"http_up_workers"`
 	HTTPUpBatchKB int `json:"http_up_batch_kb"`
@@ -557,6 +558,14 @@ func (c *Config) validate() error {
 			return errors.New("raw transport requires crypto enabled (the AEAD both encrypts and authenticates each raw packet)")
 		}
 	case "ws":
+		if c.CDNDownloadMode != "" {
+			if c.CDNDownloadMode != "stream" && c.CDNDownloadMode != "chunked" {
+				return errors.New("cdn_download_mode must be stream or chunked")
+			}
+			if c.HTTPDirectOrigin == "" || (c.Role == "client" && !c.HTTPDirectUpload) {
+				return errors.New("cdn_download_mode requires a direct client uplink")
+			}
+		}
 		if c.HTTPDirectUpload && (c.Role != "client" || c.HTTPDirectOrigin == "") {
 			return errors.New("http_direct_upload needs a client with http_direct_origin")
 		}
@@ -713,6 +722,7 @@ func (c *Config) validate() error {
 		{"cdn_carrier", "ws", c.CDNCarrier != ""},
 		{"http_direct_origin", "ws", c.HTTPDirectOrigin != ""},
 		{"http_direct_upload", "ws", c.HTTPDirectUpload},
+		{"cdn_download_mode", "ws", c.CDNDownloadMode != ""},
 		{"http_streams", "ws", c.HTTPStreams != 0},
 		{"http_up_workers", "ws", c.HTTPUpWorkers != 0},
 		{"http_up_batch_kb", "ws", c.HTTPUpBatchKB != 0},
