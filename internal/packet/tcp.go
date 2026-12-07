@@ -305,6 +305,7 @@ type TCP struct {
 	httpcMode        string
 	httpDirectOrigin string
 	httpDirectUpload bool
+	cdnDownloadMode  string
 	downloads        sync.Map
 	splitWaiting     sync.Map
 	httpSrv          atomic.Pointer[http.Server]
@@ -348,6 +349,8 @@ type TCP struct {
 func (b *TCP) SetSourceIP(ip string) { b.bindIP = ip }
 
 func (b *TCP) SetHTTPDirectOrigin(addr string) { b.httpDirectOrigin = addr }
+
+func (b *TCP) SetCDNDownloadMode(mode string) { b.cdnDownloadMode = mode }
 
 func (b *TCP) SetHTTPDirectUpload(enabled bool) { b.httpDirectUpload = enabled }
 
@@ -728,13 +731,13 @@ func (b *TCP) sniGroupHosts(g string) map[string]bool {
 	return out
 }
 
-func ListenWS(listenAddr string, dev *tun.Device, obfs, cryptoOn bool, psk, cipher, wsPath string, tlsCfg *tls.Config, carrier string, directOrigin string, extra ...*tun.Device) (*TCP, error) {
+func ListenWS(listenAddr string, dev *tun.Device, obfs, cryptoOn bool, psk, cipher, wsPath string, tlsCfg *tls.Config, carrier, directOrigin, downloadMode string, extra ...*tun.Device) (*TCP, error) {
 	ln, err := serverListen(listenAddr, tlsCfg, directOrigin != "", carrier)
 	if err != nil {
 		return nil, err
 	}
 	return &TCP{dev: dev, cryptoOn: cryptoOn, cipher: cipher, obfs: obfs, psk: psk,
-		ws: true, httpc: carrier == "http" || carrier == "grpc", httpcMode: carrier, httpDirectOrigin: directOrigin, wsPath: wsPath, addr: listenAddr, lns: []net.Listener{ln}, closeCh: make(chan struct{}),
+		ws: true, httpc: carrier == "http" || carrier == "grpc", httpcMode: carrier, httpDirectOrigin: directOrigin, cdnDownloadMode: downloadMode, wsPath: wsPath, addr: listenAddr, lns: []net.Listener{ln}, closeCh: make(chan struct{}),
 		preAuth: make(chan struct{}, maxPreAuthConns), httpcSessions: make(map[string]*httpcSession), extra: extra}, nil
 }
 
@@ -799,7 +802,7 @@ func (b *TCP) Run() error {
 			b.dialLoop()
 			errc <- nil
 		}()
-	} else if b.httpc {
+	} else if b.httpCarrierHandler() {
 		go func() { b.runHTTPCServer(); errc <- nil }()
 	} else {
 		for i := 1; i < len(b.lns); i++ {
@@ -919,7 +922,7 @@ func (b *TCP) handleServerConn(conn net.Conn) {
 	}
 	defer release()
 
-	if b.ws && !b.httpc {
+	if b.ws && !b.httpCarrierHandler() {
 		r, werr := wsServerHandshake(conn, b.wsPath, time.Now().Add(handshakeTimeout))
 		if werr != nil {
 			conn.Close()
@@ -1515,7 +1518,7 @@ func (b *TCP) dialCarrier() (net.Conn, string, string, error) {
 		var err error
 		if b.splitStream() {
 			c, edge, combo, err = b.dialSplitStream()
-		} else if b.httpc {
+		} else if b.httpCarrierHandler() {
 			c, edge, combo, err = b.establishHTTPC()
 		} else {
 			c, edge, combo, err = b.establishWS()

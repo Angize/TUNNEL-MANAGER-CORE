@@ -20,7 +20,13 @@ func (w truncatedDownload) Write(p []byte) (int, error) {
 }
 
 func TestDirectUploadRepairsOnlyTheMissingDownloadRange(t *testing.T) {
-	server := &TCP{ws: true, httpc: true, cryptoOn: true, cipher: "aes-256-gcm", psk: "download-test", wsPath: "/flow", httpDirectOrigin: "enabled", preAuth: make(chan struct{}, 8)}
+	for _, carrier := range []string{"http", "ws", "grpc"} {
+		t.Run(carrier, func(t *testing.T) { checkDownloadRepair(t, carrier) })
+	}
+}
+
+func checkDownloadRepair(t *testing.T, carrier string) {
+	server := &TCP{ws: true, httpc: carrier != "ws", httpcMode: carrier, cdnDownloadMode: "chunked", cryptoOn: true, cipher: "aes-256-gcm", psk: "download-test", wsPath: "/flow", httpDirectOrigin: "enabled", preAuth: make(chan struct{}, 8)}
 	var upgrades, partials, repairs atomic.Int64
 	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.Header.Get("Upgrade") != downloadUpgrade {
@@ -34,8 +40,15 @@ func TestDirectUploadRepairsOnlyTheMissingDownloadRange(t *testing.T) {
 	defer direct.Close()
 	var corrupt, deny atomic.Bool
 	var checkedID atomic.Value
-	edge := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
+	edge := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wireOK := r.Method == http.MethodGet
+		switch carrier {
+		case "ws":
+			wireOK = wsUpgradeForUs(r, server.wsPath)
+		case "grpc":
+			wireOK = r.Method == http.MethodPost && r.ProtoMajor == 2 && r.Header.Get("Content-Type") == "application/grpc"
+		}
+		if !wireOK {
 			t.Errorf("unexpected CDN request %s", r.Method)
 			http.NotFound(w, r)
 			return
@@ -50,17 +63,33 @@ func TestDirectUploadRepairsOnlyTheMissingDownloadRange(t *testing.T) {
 		}
 		if q.Has("next") && corrupt.CompareAndSwap(true, false) {
 			partials.Add(1)
-			w = truncatedDownload{w}
+			if carrier == "http" {
+				w = truncatedDownload{w}
+			} else {
+				value, ok := server.downloads.Load(q.Get("download"))
+				if !ok {
+					t.Error("missing session")
+					return
+				}
+				if _, _, ok = value.(*downloadBuffer).claim(r.Context()); !ok {
+					t.Error("no piece claimed")
+					return
+				}
+				http.Error(w, "interrupted CDN response", http.StatusBadGateway)
+				return
+			}
 		}
 		if q.Has("at") {
 			repairs.Add(1)
 		}
 		server.httpcHandler(w, r)
 	}))
+	edge.EnableHTTP2 = carrier == "grpc"
+	edge.StartTLS()
 	defer edge.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(edge.Certificate())
-	client := &TCP{ws: true, isClient: true, httpDirectUpload: true, wsTLS: true, wsPath: server.wsPath, wsRoots: roots, psk: server.psk, cipher: server.cipher, httpDirectOrigin: direct.Listener.Addr().String()}
+	client := &TCP{ws: true, httpc: carrier != "ws", httpcMode: carrier, cdnDownloadMode: "chunked", isClient: true, httpDirectUpload: true, wsTLS: true, wsPath: server.wsPath, wsRoots: roots, psk: server.psk, cipher: server.cipher, httpDirectOrigin: direct.Listener.Addr().String()}
 	deny.Store(true)
 	if conn, err := client.dialHTTPCOnce(edge.Listener.Addr().String(), "example.com", nil); err == nil {
 		conn.Close()
@@ -101,7 +130,7 @@ func TestDirectUploadRepairsOnlyTheMissingDownloadRange(t *testing.T) {
 }
 
 func TestDownloadWindowBoundsAndShutdown(t *testing.T) {
-	s := newDownloadBuffer()
+	s := newDownloadBuffer(downloadBlock)
 	data := bytes.Repeat([]byte{9}, downloadWindow)
 	if _, err := s.write(data, 0); err != nil {
 		t.Fatal(err)
@@ -136,10 +165,10 @@ func TestDownloadWindowBoundsAndShutdown(t *testing.T) {
 }
 
 func TestDownloadSessionProofsAreNotInterchangeable(t *testing.T) {
-	b := &TCP{psk: "test-key"}
+	b := &TCP{httpc: true, psk: "test-key"}
 	id := strings.Repeat("a", 32)
 	key := downloadKey(b.psk, "read", id)
-	b.downloads.Store(key, newDownloadBuffer())
+	b.downloads.Store(key, newDownloadBuffer(downloadBlock))
 	for _, tt := range []struct {
 		method, id, proof string
 		want              int

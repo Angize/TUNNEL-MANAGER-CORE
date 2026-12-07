@@ -53,11 +53,16 @@ func tapOrigin(t *testing.T, addr string) *splitTap {
 	return tap
 }
 func TestSplitStreamCarriesEachDirectionOnItsSelectedConnection(t *testing.T) {
-	for _, carrier := range []string{"ws", "grpc"} {
-		for _, upload := range []bool{false, true} {
+	for _, carrier := range []string{"http", "ws", "grpc"} {
+		for _, mode := range []string{"reverse", "stream", "chunked"} {
+			upload := mode != "reverse"
+			method := mode
+			if !upload {
+				method = ""
+			}
 			for _, ech := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/direct-upload=%t/ech=%t", carrier, upload, ech), func(t *testing.T) {
-					srv, e := ListenWS("127.0.0.1:0", nil, false, true, "test-split", "aes-256-gcm", "/transfer", nil, carrier, "enabled")
+				t.Run(fmt.Sprintf("%s/%s/ech=%t", carrier, mode, ech), func(t *testing.T) {
+					srv, e := ListenWS("127.0.0.1:0", nil, false, true, "test-split", "aes-256-gcm", "/transfer", nil, carrier, "enabled", method)
 					if e != nil {
 						t.Fatal(e)
 					}
@@ -75,7 +80,7 @@ func TestSplitStreamCarriesEachDirectionOnItsSelectedConnection(t *testing.T) {
 						}
 						ln.config.EncryptedClientHelloKeys = []tls.EncryptedClientHelloKey{{Config: echList[2:], PrivateKey: key}}
 					}
-					if carrier == "grpc" {
+					if srv.httpc || method == "chunked" {
 						go srv.runHTTPCServer()
 					} else {
 						go srv.acceptLoopOn(ln)
@@ -86,12 +91,13 @@ func TestSplitStreamCarriesEachDirectionOnItsSelectedConnection(t *testing.T) {
 						t.Fatal(e)
 					}
 					ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
-					client, e := DialWS(edge.Addr().String(), nil, false, true, srv.psk, srv.cipher, leaf.DNSNames[0], srv.wsPath, true, echList, ca, carrier == "grpc", carrier, false)
+					client, e := DialWS(edge.Addr().String(), nil, false, true, srv.psk, srv.cipher, leaf.DNSNames[0], srv.wsPath, true, echList, ca, carrier != "ws", carrier, false)
 					if e != nil {
 						t.Fatal(e)
 					}
 					client.SetHTTPDirectOrigin(direct.Addr().String())
 					client.SetHTTPDirectUpload(upload)
+					client.SetCDNDownloadMode(method)
 					c, _, _, e := client.dialCarrier()
 					if e != nil {
 						t.Fatal(e)
@@ -131,19 +137,34 @@ func TestSplitStreamCarriesEachDirectionOnItsSelectedConnection(t *testing.T) {
 					if _, _, _, _, e = f.readFrame(nil); e != nil {
 						t.Fatal(e)
 					}
-					for i := 0; i < count; i++ {
-						if e = server.writeFrame(typePong, payload); e != nil {
-							t.Fatal(e)
+					var ranged bool
+					srv.downloads.Range(func(_, _ any) bool { ranged = true; return false })
+					if ranged != (method == "chunked") {
+						t.Fatalf("range session active=%v", ranged)
+					}
+					sent := make(chan error, 1)
+					go func() {
+						for i := 0; i < count; i++ {
+							if err := server.writeFrame(typePong, payload); err != nil {
+								sent <- err
+								return
+							}
 						}
+						sent <- nil
+					}()
+					for i := 0; i < count; i++ {
 						typ, _, _, p, e := f.readFrame(nil)
 						if e != nil || typ != typePong || !bytes.Equal(p, payload) {
 							t.Fatalf("downstream frame %d: %v", i, e)
 						}
 					}
+					if err := <-sent; err != nil {
+						t.Fatal(err)
+					}
 					n := int64(len(payload) * count)
 					a, b, x, y := up.up.n.Load()-u0, down.down.n.Load()-d0, down.up.n.Load()-wu0, up.down.n.Load()-wd0
 					t.Logf("payload=%d upload=%d download=%d opposite=%d/%d", n, a, b, x, y)
-					if a < n || b < n || x >= n/2 || y >= n/2 {
+					if a < n || b < n || (method != "chunked" && x >= n/2) || y >= n/2 {
 						t.Fatal("payload used wrong connection")
 					}
 				})

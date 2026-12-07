@@ -389,7 +389,7 @@ func (b *TCP) establishHTTPC() (net.Conn, string, string, error) {
 }
 
 func (b *TCP) dialHTTPCOnce(dialAddr, host string, ech []byte) (net.Conn, error) {
-	if b.httpDirectUpload && b.httpcMode != "grpc" {
+	if b.usesDownloadRanges() {
 		return b.dialUploadSession(dialAddr, host, ech)
 	}
 	return b.dialHTTPCEndpoint(dialAddr, host, ech, b.wsTLS)
@@ -711,6 +711,10 @@ func (b *TCP) dialHTTPCPost(hc *http.Client, closeIdle func(), ctx context.Conte
 		}}
 		readClient = &http.Client{Transport: direct, CheckRedirect: noRedirect}
 		readBase = "http://" + b.httpDirectOrigin + b.wsPath
+		if b.httpDirectUpload {
+			hc, readClient = readClient, hc
+			base, readBase = readBase, base
+		}
 		postID = directPostID(b.psk, sid)
 		closeEdge := closeIdle
 		closeIdle = func() {
@@ -902,14 +906,15 @@ func readPostBody(r *http.Request, pool bool) ([]byte, *[]byte, error) {
 func (b *TCP) httpcHandler(w http.ResponseWriter, r *http.Request) {
 	grpc := r.Method == http.MethodPost && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
 	if b.httpDirectOrigin != "" {
+		if b.usesDownloadRanges() && r.URL.Query().Has("download") {
+			b.handleDownload(w, r)
+			return
+		}
 		if b.httpcMode == "grpc" {
 			if r.ProtoMajor != 2 || !grpc {
 				http.NotFound(w, r)
 				return
 			}
-		} else if r.URL.Query().Has("download") {
-			b.handleDownload(w, r)
-			return
 		} else if grpc {
 			http.NotFound(w, r)
 			return
