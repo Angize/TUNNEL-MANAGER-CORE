@@ -207,14 +207,14 @@ func main() {
 		setupClient(b, cfg, true)
 	}
 
-	if (cfg.HTTPUpWorkers | cfg.HTTPUpBatchKB | cfg.HTTPUpRate) != 0 {
-		packet.SetHTTPUpstream(cfg.HTTPUpWorkers, cfg.HTTPUpBatchKB, cfg.HTTPUpRate)
-		log.Printf("tnl-core: httpc upstream: workers=%d batch=%dKB rate=%d/s (0 = default)",
-			cfg.HTTPUpWorkers, cfg.HTTPUpBatchKB, cfg.HTTPUpRate)
+	if cfg.HTTPUpWorkers != nil || cfg.HTTPUpBatchKB != nil || cfg.HTTPUpRate != nil {
+		workers, batch, rate := intOrZero(cfg.HTTPUpWorkers), intOrZero(cfg.HTTPUpBatchKB), intOrZero(cfg.HTTPUpRate)
+		packet.SetHTTPUpstream(workers, batch, rate)
+		log.Printf("tnl-core: httpc upstream: workers=%d batch=%dKB rate=%d/s", workers, batch, rate)
 	}
-	if cfg.HTTPStreams != 0 {
-		packet.SetHTTPStreams(cfg.HTTPStreams)
-		log.Printf("tnl-core: httpc carrier streams=%d", cfg.HTTPStreams)
+	if cfg.HTTPStreams != nil {
+		packet.SetHTTPStreams(*cfg.HTTPStreams)
+		log.Printf("tnl-core: httpc carrier streams=%d", *cfg.HTTPStreams)
 	}
 
 	if len(cfg.PeerSrcIPs) > 0 {
