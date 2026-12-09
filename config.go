@@ -198,10 +198,10 @@ type Config struct {
 	CDNUplink        string `json:"cdn_uplink"`
 	CDNDownlink      string `json:"cdn_downlink"`
 
-	HTTPUpWorkers int `json:"http_up_workers"`
-	HTTPUpBatchKB int `json:"http_up_batch_kb"`
-	HTTPUpRate    int `json:"http_up_rate"`
-	HTTPStreams   int `json:"http_streams"`
+	HTTPUpWorkers *int `json:"http_up_workers,omitempty"`
+	HTTPUpBatchKB *int `json:"http_up_batch_kb,omitempty"`
+	HTTPUpRate    *int `json:"http_up_rate,omitempty"`
+	HTTPStreams   *int `json:"http_streams,omitempty"`
 
 	WSECH string `json:"ws_ech"`
 	WSCA  string `json:"ws_ca"`
@@ -395,7 +395,50 @@ func (c *Config) rawPath() *packet.RawPath {
 	return &packet.RawPath{SendLocal: c.RawDownLocal, SendPeer: c.RawDownPeer, ReceiveLocal: c.Listen, ReceivePeer: c.Peer}
 }
 
+func intOrZero(v *int) int {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func (c *Config) validateHTTPShape() error {
+	directChunks := c.CDNUplink == "direct" && c.CDNDownlink == "chunked"
+	if c.CDNUplink == "" {
+		directChunks = c.CDNDownloadMode == "chunked" || (c.HTTPDirectUpload && c.CDNDownloadMode == "" && c.CDNCarrier == "http")
+	}
+	enabled := c.Transport == "ws" && !directChunks && (c.Role == "client" || c.Role == "server")
+	http := c.CDNCarrier == "http"
+	client := c.Role == "client"
+	chunkUp := c.CDNUplink == "chunked"
+	for _, field := range []struct {
+		name      string
+		value     *int
+		low, high int
+		allowed   bool
+	}{
+		{"http_up_workers", c.HTTPUpWorkers, 1, packet.MaxHTTPUpWorkers, http || chunkUp},
+		{"http_up_batch_kb", c.HTTPUpBatchKB, packet.MinHTTPUpBatchKB, packet.MaxHTTPUpBatchKB, http || (chunkUp && !client)},
+		{"http_up_rate", c.HTTPUpRate, 0, packet.MaxHTTPUpRate, (http || chunkUp) && client},
+		{"http_streams", c.HTTPStreams, 1, packet.MaxHTTPStreams, (http || c.CDNCarrier == "grpc") && client},
+	} {
+		if field.value == nil {
+			continue
+		}
+		if !enabled || !field.allowed {
+			return fmt.Errorf("%s is unavailable for this carrier, path or role", field.name)
+		}
+		if *field.value < field.low || *field.value > field.high {
+			return fmt.Errorf("%s must be between %d and %d", field.name, field.low, field.high)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validate() error {
+	if err := c.validateHTTPShape(); err != nil {
+		return err
+	}
 	if path := c.rawPath(); path != nil {
 		if c.Transport != "raw" || (c.Role != "client" && c.Role != "server") || len(c.PeerIPs)+len(c.SrcIPs)+len(c.PeerSrcIPs)+len(c.ListenIPs) != 0 {
 			return errors.New("directional addresses require a direct RAW tunnel with fixed IPv4 endpoints")
@@ -617,32 +660,6 @@ func (c *Config) validate() error {
 			}
 		}
 
-		if c.HTTPStreams != 0 {
-			if c.Role != "client" || (c.CDNCarrier != "http" && c.CDNCarrier != "grpc") {
-				return errors.New("http_streams applies to an http- or grpc-carrier CLIENT only")
-			}
-			if c.HTTPStreams < 0 || c.HTTPStreams > packet.MaxHTTPStreams {
-				return fmt.Errorf("http_streams must be between 1 and %d (0 = default)", packet.MaxHTTPStreams)
-			}
-		}
-		if c.HTTPUpRate != 0 && (c.Role != "client" || c.CDNCarrier != "http") {
-			return errors.New("http_up_rate paces the client's POSTs and applies to an http-carrier CLIENT only")
-		}
-		if c.HTTPUpWorkers != 0 || c.HTTPUpBatchKB != 0 || c.HTTPUpRate != 0 {
-			if c.CDNCarrier != "http" {
-				return errors.New("http_up_workers/http_up_batch_kb/http_up_rate apply to the http carrier only")
-			}
-			if c.HTTPUpWorkers < 0 || c.HTTPUpWorkers > packet.MaxHTTPUpWorkers {
-				return fmt.Errorf("http_up_workers must be between 1 and %d (0 = default)", packet.MaxHTTPUpWorkers)
-			}
-
-			if c.HTTPUpBatchKB < 0 || c.HTTPUpBatchKB > packet.MaxHTTPUpBatchKB {
-				return fmt.Errorf("http_up_batch_kb must be between 0 and %d (0 = default; a value below 8 is raised to 8)", packet.MaxHTTPUpBatchKB)
-			}
-			if c.HTTPUpRate < 0 || c.HTTPUpRate > packet.MaxHTTPUpRate {
-				return fmt.Errorf("http_up_rate must be between 1 and %d POSTs/sec (0 = unpaced)", packet.MaxHTTPUpRate)
-			}
-		}
 		if c.SNISplit {
 			if !c.WSTLS || c.Role != "client" {
 				return errors.New("sni_split requires ws_tls on a client")
@@ -732,10 +749,6 @@ func (c *Config) validate() error {
 		{"cdn_download_mode", "ws", c.CDNDownloadMode != ""},
 		{"cdn_uplink", "ws", c.CDNUplink != ""},
 		{"cdn_downlink", "ws", c.CDNDownlink != ""},
-		{"http_streams", "ws", c.HTTPStreams != 0},
-		{"http_up_workers", "ws", c.HTTPUpWorkers != 0},
-		{"http_up_batch_kb", "ws", c.HTTPUpBatchKB != 0},
-		{"http_up_rate", "ws", c.HTTPUpRate != 0},
 		{"ws_edge_ips", "ws", len(c.WSEdgeIPs) > 0},
 		{"ws_edge_ip_groups", "ws", len(c.WSEdgeIPGroups) > 0},
 		{"ws_edge_snis", "ws", len(c.WSEdgeSNIs) > 0},

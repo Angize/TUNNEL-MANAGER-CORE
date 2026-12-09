@@ -181,6 +181,7 @@ type seqChunk struct {
 
 const (
 	MaxHTTPUpWorkers = 96
+	MinHTTPUpBatchKB = 8
 	MaxHTTPUpBatchKB = 512
 	MaxHTTPUpRate    = 1000
 )
@@ -200,7 +201,7 @@ func SetHTTPUpstream(workers, batchKB, ratePerSec int) {
 		chunkUploadWorkers = workers
 	}
 	if batchKB > 0 {
-		maxUpBatch = max(batchKB, 8) << 10
+		maxUpBatch = max(batchKB, MinHTTPUpBatchKB) << 10
 	}
 	if ratePerSec > 0 {
 		upMinGap = time.Second / time.Duration(ratePerSec)
